@@ -104,9 +104,10 @@ function Detail({ docId }) {
 }
 
 /**
- * 페이지 번호 줄:  « 처음  ‹ 이전  1 2 3 … 10  다음 ›  끝 »
- * 번호는 PAGE_GROUP(10)개씩 묶어서 보여 준다. 지금 페이지가 13 이면 11~20 이 보인다.
- * [이전]/[다음]은 앞·뒤 묶음의 첫 페이지로 간다 (13 에서 [다음] → 21, [이전] → 10).
+ * 페이지 번호 줄:  « 처음  ‹ 이전   1 2 3 … 10   다음 ›  끝 »
+ * - 번호는 버튼 모양이 아닌 그냥 숫자(글자)로 보여 주고, 누르면 그 페이지로 간다. 지금 페이지는 굵게 표시한다
+ * - 번호는 PAGE_GROUP(10)개씩 묶어서 보여 준다. 지금 페이지가 13 이면 11~20 이 보인다
+ * - [이전]/[다음]은 한 페이지씩 움직인다. 묶음 끝에서 [다음]을 누르면 다음 묶음(11~20)이 보인다
  */
 function Pager({ page, pages, onGo }) {
   if (pages <= 1) return null
@@ -118,15 +119,30 @@ function Pager({ page, pages, onGo }) {
       <button disabled={page === 1} onClick={() => onGo(1)} title="첫 페이지">
         « 처음
       </button>
-      <button disabled={first === 1} onClick={() => onGo(first - 1)} title={`${PAGE_GROUP}페이지 앞으로`}>
+      <button disabled={page === 1} onClick={() => onGo(page - 1)} title="이전 페이지">
         ‹ 이전
       </button>
-      {numbers.map((n) => (
-        <button key={n} className={n === page ? 'current' : ''} aria-current={n === page ? 'page' : undefined} onClick={() => n !== page && onGo(n)}>
-          {n}
-        </button>
-      ))}
-      <button disabled={last === pages} onClick={() => onGo(last + 1)} title={`${PAGE_GROUP}페이지 뒤로`}>
+      <span className="page-numbers">
+        {numbers.map((n) =>
+          n === page ? (
+            <strong key={n} aria-current="page">
+              {n}
+            </strong>
+          ) : (
+            <a
+              key={n}
+              href={`?page=${n}`}
+              onClick={(e) => {
+                e.preventDefault() // 주소 이동은 onGo(검색 조건 유지)가 하므로 브라우저 기본 이동은 막는다
+                onGo(n)
+              }}
+            >
+              {n}
+            </a>
+          ),
+        )}
+      </span>
+      <button disabled={page === pages} onClick={() => onGo(page + 1)} title="다음 페이지">
         다음 ›
       </button>
       <button disabled={page === pages} onClick={() => onGo(pages)} title="마지막 페이지">

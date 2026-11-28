@@ -586,15 +586,27 @@ select {
   margin-top: 16px;
   font-size: 14px;
 }
-.pager button {
-  min-width: 34px;
+.pager .page-numbers {
+  display: flex;
+  gap: 2px;
+  margin: 0 8px;
 }
-.pager button.current {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #fff;
-  font-weight: 600;
-  cursor: default;
+.pager .page-numbers a,
+.pager .page-numbers strong {
+  min-width: 26px;
+  padding: 4px 6px;
+  text-align: center;
+}
+.pager .page-numbers a {
+  color: #495057;
+  text-decoration: none;
+}
+.pager .page-numbers a:hover {
+  color: var(--primary);
+  text-decoration: underline;
+}
+.pager .page-numbers strong {
+  color: var(--primary);
 }
 .muted {
   color: var(--muted);
