@@ -18,7 +18,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { api } from '../api/client'
 
-const PAGE_SIZE = 20
+const PAGE_SIZE = 20 // 한 페이지에 보여 줄 글 수
+const PAGE_GROUP = 10 // 아래에 한 번에 보여 줄 페이지 번호 수 (1~10, 11~20, ...)
 const EMPTY = { fileName: '', dateFrom: '', dateTo: '' }
 
 /** '2026-11-27T16:40:01' → '2026-11-27 16:40' */
@@ -99,6 +100,39 @@ function Detail({ docId }) {
       {error && <p className="error">{error}</p>}
       {doc && <div className="card">{doc.extracted_text ? <TextBody text={doc.extracted_text} /> : <p className="muted">(추출된 글자가 없습니다)</p>}</div>}
     </section>
+  )
+}
+
+/**
+ * 페이지 번호 줄:  « 처음  ‹ 이전  1 2 3 … 10  다음 ›  끝 »
+ * 번호는 PAGE_GROUP(10)개씩 묶어서 보여 준다. 지금 페이지가 13 이면 11~20 이 보인다.
+ * [이전]/[다음]은 앞·뒤 묶음의 첫 페이지로 간다 (13 에서 [다음] → 21, [이전] → 10).
+ */
+function Pager({ page, pages, onGo }) {
+  if (pages <= 1) return null
+  const first = Math.floor((page - 1) / PAGE_GROUP) * PAGE_GROUP + 1
+  const last = Math.min(first + PAGE_GROUP - 1, pages)
+  const numbers = Array.from({ length: last - first + 1 }, (_, i) => first + i)
+  return (
+    <nav className="pager" aria-label="페이지">
+      <button disabled={page === 1} onClick={() => onGo(1)} title="첫 페이지">
+        « 처음
+      </button>
+      <button disabled={first === 1} onClick={() => onGo(first - 1)} title={`${PAGE_GROUP}페이지 앞으로`}>
+        ‹ 이전
+      </button>
+      {numbers.map((n) => (
+        <button key={n} className={n === page ? 'current' : ''} aria-current={n === page ? 'page' : undefined} onClick={() => n !== page && onGo(n)}>
+          {n}
+        </button>
+      ))}
+      <button disabled={last === pages} onClick={() => onGo(last + 1)} title={`${PAGE_GROUP}페이지 뒤로`}>
+        다음 ›
+      </button>
+      <button disabled={page === pages} onClick={() => onGo(pages)} title="마지막 페이지">
+        끝 »
+      </button>
+    </nav>
   )
 }
 
@@ -240,19 +274,7 @@ function BoardList() {
               </tbody>
             </table>
           </div>
-          {pages > 1 && (
-            <div className="pager">
-              <button disabled={page <= 1} onClick={() => go({ fileName, dateFrom, dateTo }, page - 1)}>
-                이전
-              </button>
-              <span>
-                {page} / {pages}
-              </span>
-              <button disabled={page >= pages} onClick={() => go({ fileName, dateFrom, dateTo }, page + 1)}>
-                다음
-              </button>
-            </div>
-          )}
+          <Pager page={page} pages={pages} onGo={(p) => go({ fileName, dateFrom, dateTo }, p)} />
         </div>
       )}
     </section>

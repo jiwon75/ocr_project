@@ -579,11 +579,22 @@ select {
 }
 .pager {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-items: center;
-  gap: 12px;
-  margin-top: 12px;
+  gap: 4px;
+  margin-top: 16px;
   font-size: 14px;
+}
+.pager button {
+  min-width: 34px;
+}
+.pager button.current {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 600;
+  cursor: default;
 }
 .muted {
   color: var(--muted);
