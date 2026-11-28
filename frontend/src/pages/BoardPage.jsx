@@ -8,8 +8,14 @@
  * - 날짜: 업로드 날짜 기간 (시작일·끝일 모두 포함). 둘 중 하나만 넣어도 된다
  *
  * 상세보기에서 [결과 화면에서 열기]를 누르면 원본 이미지·블록 수정·다운로드가 있는 기존 결과 화면으로 간다.
+ *
+ * [주소(URL)]
+ * - /board?file_name=보고서&date_from=2026-11-01&date_to=2026-11-30&page=2 : 검색 조건과 페이지를 주소에 둔다.
+ *   그래서 상세보기에서 [← 목록](뒤로 가기)을 누르면 보던 검색 결과·페이지로 그대로 돌아온다.
+ * - /board/:docId : 상세보기
  */
 import { useCallback, useEffect, useState } from 'react'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { api } from '../api/client'
 
 const PAGE_SIZE = 20
@@ -53,7 +59,11 @@ function TextBody({ text }) {
   )
 }
 
-function Detail({ docId, onBack, onOpen }) {
+function Detail({ docId }) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  // 목록에서 들어왔으면 뒤로 가기(검색 조건 유지), 주소로 바로 들어왔으면 게시판 첫 화면으로
+  const back = () => (location.state?.fromList ? navigate(-1) : navigate('/board'))
   const [doc, setDoc] = useState(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -71,7 +81,7 @@ function Detail({ docId, onBack, onOpen }) {
   return (
     <section className="board-detail">
       <div className="toolbar card">
-        <button onClick={onBack}>← 목록</button>
+        <button onClick={back}>← 목록</button>
         <strong className="grow">{doc?.file_name ?? ''}</strong>
         {doc && (
           <>
@@ -79,7 +89,7 @@ function Detail({ docId, onBack, onOpen }) {
               업로드 {fmt(doc.uploaded_at)} · 변환 {fmt(doc.converted_at)}
             </span>
             <button onClick={copy}>복사</button>
-            <button className="primary" onClick={() => onOpen(docId)} title="원본 이미지, 블록 수정·재시도, 다운로드">
+            <button className="primary" onClick={() => navigate(`/documents/${docId}`)} title="원본 이미지, 블록 수정·재시도, 다운로드">
               결과 화면에서 열기
             </button>
           </>
@@ -92,22 +102,54 @@ function Detail({ docId, onBack, onOpen }) {
   )
 }
 
-export default function BoardPage({ onOpen }) {
-  const [form, setForm] = useState(EMPTY) // 입력 중인 검색 조건
-  const [query, setQuery] = useState(EMPTY) // [검색]을 누른 조건 (입력할 때마다 서버에 묻지 않도록 나눠 둔다)
-  const [page, setPage] = useState(1)
+/** 주소의 ?file_name=&date_from=&date_to= → 검색 조건 */
+const readQuery = (params) => ({
+  fileName: params.get('file_name') ?? '',
+  dateFrom: params.get('date_from') ?? '',
+  dateTo: params.get('date_to') ?? '',
+})
+
+export default function BoardPage() {
+  const { docId } = useParams()
+  return docId ? <Detail key={docId} docId={docId} /> : <BoardList />
+}
+
+function BoardList() {
+  const navigate = useNavigate()
+  const [params, setParams] = useSearchParams()
+  // [검색]을 누른 조건과 페이지는 주소에 있다 (입력할 때마다 서버에 묻지 않도록, 입력 중인 값 form 과 나눠 둔다)
+  const fileName = params.get('file_name') ?? ''
+  const dateFrom = params.get('date_from') ?? ''
+  const dateTo = params.get('date_to') ?? ''
+  const page = Math.max(1, Number(params.get('page')) || 1)
+  const [form, setForm] = useState(() => readQuery(params))
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
-  const [openId, setOpenId] = useState(null)
+
+  // 메뉴를 다시 누르거나 뒤로 가기로 주소가 바뀌면 입력칸도 주소의 조건으로 맞춘다
+  useEffect(() => {
+    setForm({ fileName, dateFrom, dateTo })
+  }, [fileName, dateFrom, dateTo])
+
+  /** 검색 조건·페이지를 주소에 쓴다. 빈 값은 주소에서 뺀다 */
+  const go = (q, p) => {
+    const next = new URLSearchParams()
+    if (q.fileName) next.set('file_name', q.fileName)
+    if (q.dateFrom) next.set('date_from', q.dateFrom)
+    if (q.dateTo) next.set('date_to', q.dateTo)
+    if (p > 1) next.set('page', String(p))
+    setParams(next)
+  }
+  const open = (id) => navigate(`/board/${id}`, { state: { fromList: true } })
 
   const load = useCallback(async () => {
     setError('')
     try {
-      setData(await api.documents({ ...query, page, size: PAGE_SIZE }))
+      setData(await api.documents({ fileName, dateFrom, dateTo, page, size: PAGE_SIZE }))
     } catch (err) {
       setError(err.message)
     }
-  }, [query, page])
+  }, [fileName, dateFrom, dateTo, page])
 
   useEffect(() => {
     load()
@@ -119,19 +161,15 @@ export default function BoardPage({ onOpen }) {
       setError('시작 날짜가 끝 날짜보다 늦습니다.')
       return
     }
-    setQuery({ ...form, fileName: form.fileName.trim() })
-    setPage(1)
+    go({ ...form, fileName: form.fileName.trim() }, 1)
   }
 
   const clear = () => {
     setForm(EMPTY)
-    setQuery(EMPTY)
-    setPage(1)
+    go(EMPTY, 1)
   }
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }))
-
-  if (openId) return <Detail docId={openId} onBack={() => setOpenId(null)} onOpen={onOpen} />
 
   const pages = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : 1
 
@@ -186,7 +224,7 @@ export default function BoardPage({ onOpen }) {
                   </tr>
                 )}
                 {data.items.map((item, i) => (
-                  <tr key={item.doc_id} onClick={() => setOpenId(item.doc_id)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && setOpenId(item.doc_id)}>
+                  <tr key={item.doc_id} onClick={() => open(item.doc_id)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && open(item.doc_id)}>
                     {/* 번호: 최신 글이 가장 큰 번호 (게시판 관례) */}
                     <td className="num">{data.total - (page - 1) * PAGE_SIZE - i}</td>
                     <td className="title">
@@ -204,13 +242,13 @@ export default function BoardPage({ onOpen }) {
           </div>
           {pages > 1 && (
             <div className="pager">
-              <button disabled={page <= 1} onClick={() => setPage(page - 1)}>
+              <button disabled={page <= 1} onClick={() => go({ fileName, dateFrom, dateTo }, page - 1)}>
                 이전
               </button>
               <span>
                 {page} / {pages}
               </span>
-              <button disabled={page >= pages} onClick={() => setPage(page + 1)}>
+              <button disabled={page >= pages} onClick={() => go({ fileName, dateFrom, dateTo }, page + 1)}>
                 다음
               </button>
             </div>

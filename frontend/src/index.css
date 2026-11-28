@@ -477,15 +477,26 @@ select {
   margin: 8px 0 2px;
 }
 
-/* ---------- 화면 전환 탭 ---------- */
-.tabs {
+/* ---------- TOP 메뉴 (React Router NavLink) ---------- */
+.top-menu {
   display: flex;
   gap: 4px;
+  margin-left: 32px;
+  margin-right: auto;
 }
-.tabs button.active {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #fff;
+.top-menu a {
+  padding: 8px 14px;
+  color: #495057;
+  text-decoration: none;
+  font-weight: 500;
+  border-bottom: 3px solid transparent;
+}
+.top-menu a:hover {
+  color: var(--primary);
+}
+.top-menu a.active {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
 }
 
 /* ---------- 변환 결과 게시판 ---------- */
