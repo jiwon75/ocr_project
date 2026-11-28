@@ -14,8 +14,8 @@ import ProgressPanel from '../components/ProgressPanel'
 import ResultView from '../components/ResultView'
 import UploadPanel from '../components/UploadPanel'
 
-export default function DocumentPage({ serverReady }) {
-  const [docId, setDocId] = useState(null)
+export default function DocumentPage({ serverReady, initialDocId = null }) {
+  const [docId, setDocId] = useState(initialDocId)
   const [status, setStatus] = useState(null)
   const [data, setData] = useState(null) // 블록 목록 (결과 화면용)
   const [uploading, setUploading] = useState(false)
@@ -40,6 +40,18 @@ export default function DocumentPage({ serverReady }) {
   }
 
   const loadBlocks = useCallback(async (id) => setData(await api.blocks(id)), [])
+
+  // 게시판에서 [결과 화면에서 열기]로 들어온 경우: 이미 처리된 문서의 상태와 블록을 바로 불러온다
+  useEffect(() => {
+    if (!initialDocId) return
+    api
+      .status(initialDocId)
+      .then(async (s) => {
+        setStatus(s)
+        if (s.status === 'done') await loadBlocks(initialDocId)
+      })
+      .catch((err) => setError(err.message))
+  }, [initialDocId, loadBlocks])
 
   // 진행 상태 폴링(일정 간격으로 물어보기). 끝나거나 실패하면 멈춘다
   useEffect(() => {

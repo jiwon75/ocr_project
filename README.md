@@ -241,6 +241,8 @@ npm run dev
 |---|---|---|
 | GET | `/api/health` | 서버·모델 준비 상태 (준비 전 503) |
 | POST | `/api/documents` | 파일 1개 + `language`(auto/ko/en) → `doc_id` (202, 처리는 백그라운드) |
+| GET | `/api/documents?file_name=&date_from=&date_to=&page=1&size=20` | 변환 결과 게시판 목록. 파일명은 부분 일치(LIKE), 날짜는 업로드일 기간(YYYY-MM-DD, 양 끝 포함) |
+| GET | `/api/documents/{doc_id}/text` | DB(extracted_texts)에 저장된 변환 텍스트 (게시판 상세보기) |
 | GET | `/api/documents/{doc_id}/status` | `queued/analyzing/processing/merging/done/failed`, 진행률, 실패 사유 |
 | GET | `/api/documents/{doc_id}/structure` | structure.json |
 | GET | `/api/documents/{doc_id}/blocks` | 전체 블록 + 결과 (화면용) |
