@@ -123,8 +123,11 @@ frontend/
   .env.example            VITE_API_URL, VITE_MAX_FILE_SIZE_MB 등
   src/
     config.js             VITE_ 설정 읽기
+    main.jsx              BrowserRouter (React Router)
+    App.jsx               TOP 메뉴 + 화면 주소(Routes)
     api/client.js         backend 호출
-    pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름
+    pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름 (/, /documents/:docId)
+    pages/BoardPage.jsx     변환 결과 게시판: 검색·목록·페이지 번호·상세보기 (/board, /board/:docId)
     components/           UploadPanel, ProgressPanel, ResultView, PageViewer, BlockItem
 ```
 
@@ -153,6 +156,8 @@ cd frontend
 npm install
 copy .env.example .env
 ```
+
+> 게시판 메뉴를 추가하면서 `react-router` 패키지가 늘었습니다. 이전에 설치했던 PC 에서도 `git pull` 뒤 `npm install` 을 한 번 다시 실행하세요.
 
 > `.env` 는 PC 마다 다를 수 있고 git 에 올라가지 않습니다. 새 항목을 추가하면 `.env.example` 에도 같이 추가해 주세요 (테스트가 검사합니다).
 
@@ -199,6 +204,22 @@ ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
 - 교정은 **제안만** 합니다. 체크해서 [적용] 한 것만 `edited_text`(블록, 또는 표 칸)에 저장되고 원본은 남습니다. "원래대로" 로 되돌릴 수 있습니다.
 - 숫자 오인식(`1DD` → `100`)은 규칙으로 찾고, 한글 오타는 LLM 이 찾습니다. LLM 이 엉뚱한 단어로 바꾸거나 숫자 자릿수를 바꾸는 제안은 자동으로 뺍니다.
 - 시험해 본 결과 작은 모델(gemma4:e4b)은 한글 오타를 놓치는 경우가 많습니다. qwen3.6 은 이 PC 에서 70~200초로 너무 느리고 더 낫지도 않았습니다.
+
+### 화면 메뉴와 변환 결과 게시판
+
+맨 위 메뉴로 화면을 바꿉니다 (React Router). 화면마다 주소가 있어서 새로고침·뒤로 가기·즐겨찾기를 해도 같은 화면이 열립니다.
+
+| 메뉴 | 주소 | 화면 |
+|---|---|---|
+| OCR 변환 | `/` | 파일 업로드 |
+| | `/documents/{doc_id}` | 업로드한 문서의 진행 상태 → 결과 화면 |
+| 변환 결과 게시판 | `/board` | 변환이 끝난 문서 목록 (최신 업로드 순) |
+| | `/board/{doc_id}` | 상세보기: DB(`extracted_texts`)에 저장된 변환 텍스트. 탭으로 나뉜 줄은 표로 보여 줌 |
+
+- **검색**: 파일명은 SQL `LIKE '%입력%'` 부분 일치입니다 (영문 대소문자 구분 없음, 입력한 `%` `_` 는 글자 그대로 찾음). 날짜는 **업로드 날짜** 기간이고 시작일·끝일을 모두 포함하며, 둘 중 하나만 넣어도 됩니다.
+- 검색 조건과 페이지는 주소에 남습니다 (예: `/board?file_name=보고서&date_from=2026-11-01&page=2`). 상세보기에서 **← 목록** 을 누르면 보던 검색 결과·페이지로 돌아옵니다.
+- **페이지**: 한 페이지에 20건, 아래 페이지 번호는 10개씩 묶어 숫자로 보여 줍니다 (`« 처음 ‹ 이전 1 2 … 10 다음 › 끝 »`). 이전/다음은 한 페이지씩 움직이고, 10페이지에서 다음을 누르면 11~20 묶음이 보입니다. 건수는 `BoardPage.jsx` 의 `PAGE_SIZE`, 번호 묶음 크기는 `PAGE_GROUP` 으로 바꿉니다.
+- 상세보기의 **결과 화면에서 열기** 는 원본 이미지·블록 수정·다운로드가 있는 결과 화면(`/documents/{doc_id}`)으로 갑니다.
 
 ---
 
@@ -277,6 +298,7 @@ python -m pytest -m "not models"    # 실제 모델 없이 빠르게 (약 1분)
 | `test_stage3_merge.py` | order 순서, txt/md, 구분선, 디버그 주석, DB 저장, (실제 모델) 30초 안에 끝나는지 |
 | `test_rules.py` | 규칙 1~4 (retry 후 번호 불변, 낮은 confidence → 추출 실패, bbox null, .env/.gitignore) |
 | `test_runtime.py` | health not_ready→ready, 모델 한 번만 로딩, **시간 초과 시 실제 중단 + 다음 파일 정상**, 워커 비정상 종료, 손상 파일, 로그 형식·traceback |
+| `test_board.py` | 게시판 목록(변환된 문서만, 최신순), 파일명 LIKE 부분 일치·특수문자, 업로드 날짜 기간(양 끝 포함), 잘못된 날짜, 페이지, 상세보기 |
 | `test_api_db.py` | 5MB 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
 
 - 시간 초과 테스트는 테스트 시간을 줄이려고 `PROCESS_TIMEOUT_SEC=3` 으로 바꾸고 "120초 걸리는 가짜 파일"을 넣습니다. 30이라는 값도 설정이라 같은 코드가 동작합니다.
