@@ -1,0 +1,28 @@
+# Qwen3 8B (Hugging Face 공식 GGUF) 를 "생각 과정 없이" 바로 답하게 하는 설정
+#
+# 만들기:  ollama create qwen3-8b-nothink -f eval/modelfiles/qwen3-8b-nothink.Modelfile
+# 쓰기:    backend/.env 의 OLLAMA_MODEL=qwen3-8b-nothink
+#
+# [왜 필요한지]
+# Qwen3 는 답하기 전에 <think> ... </think> 안에 생각 과정을 길게 쓰는 모델이다.
+# 우리 코드(app/assist/ollama.py)는 think=False 로 이걸 끄는데, hf.co/... 로 받은 GGUF 의 대화 형식에는
+# Ollama 의 think 설정이 연결되어 있지 않아서 무시되고, 영어 생각 과정("Okay, let's tackle...")이 답에 그대로 섞였다.
+# Qwen 공식 방법(enable_thinking=False)과 같이, 답 앞에 빈 <think></think> 를 미리 넣어 생각을 건너뛰게 한다.
+# 대화 형식은 Qwen 표준 ChatML (<|im_start|>역할 ... <|im_end|>).
+
+FROM hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M
+
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}
+{{- range .Messages }}{{ if ne .Role "system" }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}{{ end }}<|im_start|>assistant
+<think>
+
+</think>
+
+"""
+
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|im_start|>"

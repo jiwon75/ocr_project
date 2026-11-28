@@ -4,8 +4,10 @@
 
   python eval/compare_llm.py --docs "문서 폴더"                       → ollama list 의 모든 모델 비교
   python eval/compare_llm.py --docs "문서 폴더" --models gemma4:e4b hf.co/...   → 고른 모델만
+  python eval/compare_llm.py --docs "문서 폴더" --summary-rule "숫자는 빠뜨리지 않는다"  → 요약 프롬프트에 규칙 한 줄을 더해 시험
+  python eval/compare_llm.py --docs "문서 폴더" --rescore "결과 폴더"   → 저장된 제안으로 교정 점수만 다시 매기기
 
-  문서 폴더: eval/make_docs.py 로 만든 문서 5개 + answers.json 이 있는 곳
+  문서 폴더: eval/make_docs.py 로 만든 문서들 + answers.json 이 있는 곳
   결과:      --out 폴더 (안 주면 문서 폴더/비교결과_날짜시각/) 에 요약표.md, 상세.csv, 모델별/*.json
 
 [왜 이렇게 만들었는지]
@@ -15,6 +17,8 @@
 - OCR 은 모델과 상관없으므로 한 번만 하고, 모든 모델이 같은 OCR 결과를 받는다 (공정한 비교).
 - 모델마다 첫 요청(모델을 GPU 에 올리는 시간)을 따로 재서 처리 시간에 섞이지 않게 한다.
   다 쓴 모델은 내려서(unload) 다음 모델이 GPU 메모리를 온전히 쓰게 한다.
+- --summary-rule 은 요약 프롬프트(app/assist/core.py 의 SUMMARY_*)에 규칙 한 줄을 "이 실행 안에서만" 더한다.
+  프롬프트는 모든 모델이 같이 쓰는 것이라, 소스를 고치기 전에 효과가 있는지 여기서 먼저 시험하기 위해서다. 소스 파일은 바뀌지 않는다.
 - [규칙 2] 교정 제안은 점수를 매기려고 "복사본"에만 적용한다. 실제 결과·DB 는 건드리지 않는다.
 - 실행 결과는 프로젝트 폴더 밖에만 쓴다 (테스트 결과가 git 에 섞이지 않게). OCR 중간 파일은 임시 폴더에 두고 지운다.
 
@@ -27,7 +31,6 @@
 import argparse
 import copy
 import csv
-import difflib
 import json
 import re
 import shutil
@@ -41,6 +44,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
+
+from rapidfuzz.distance import Levenshtein  # noqa: E402  (requirements-dev.txt)
 
 from app import db  # noqa: E402  (위에서 backend 를 import 경로에 넣은 뒤에 불러와야 한다)
 from app.assist import core  # noqa: E402
@@ -65,10 +70,12 @@ def squeeze(text: str) -> str:
 
 
 def char_errors(ref: str, hyp: str) -> int:
-    """정답(ref)과 결과(hyp)가 다른 글자 수 (바뀐·빠진·더해진 글자). 공백은 무시한다."""
-    ref, hyp = squeeze(ref), squeeze(hyp)
-    ops = difflib.SequenceMatcher(None, ref, hyp, autojunk=False).get_opcodes()
-    return sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != "equal")
+    """
+    정답(ref)과 결과(hyp)가 다른 글자 수 = 편집 거리(Levenshtein: 글자를 몇 번 바꾸고·지우고·넣어야 같아지나). 공백은 무시한다.
+    처음에는 파이썬 기본 difflib 로 셌는데, difflib 는 "대략" 맞추는 방식이라 OCR 결과에 같은 표가 두 번 들어간 문서(06)에서
+    줄 맞춤이 꼬여 맞게 고친 제안(2O26 → 2026)까지 틀린 글자가 늘어난 것으로 셌다. 편집 거리는 항상 정확한 최솟값이다.
+    """
+    return Levenshtein.distance(squeeze(ref), squeeze(hyp))
 
 
 def fact_found(fact: str, summary: str) -> bool:
@@ -149,7 +156,23 @@ def unload(settings: Settings, model: str) -> None:
         pass  # 내리기 실패는 비교 결과에 영향이 작아서 무시한다
 
 
-def score_corrections(suggestions: list[dict], structure: dict, results: dict, answer: str, settings: Settings) -> dict:
+LOOKALIKE_TOKEN = re.compile(r"[0-9OlI][0-9OlI,]*")  # make_docs.py 와 같은 규칙: 숫자 덩어리 (O·l·I 섞인 것 포함)
+
+
+def lookalike_score(before_text: str, after_text: str, spec: dict) -> dict:
+    """
+    06 문서용: 숫자 자리에 잘못 들어간 O·l 을 몇 곳 고쳤나 / 원래 영문자(OCR, OLED, 김OO 등)를 망가뜨렸나.
+    spec = answers.json 의 "lookalike": {"wrong_tokens": [...], "must_keep": [...]}
+    """
+    wrong = set(spec["wrong_tokens"])
+    count = lambda text: sum(1 for t in LOOKALIKE_TOKEN.findall(text) if t in wrong)  # noqa: E731
+    total, left = count(before_text), count(after_text)
+    broken = [k for k in spec["must_keep"] if k in before_text and after_text.count(k) < before_text.count(k)]
+    return {"total": total, "fixed": total - left, "broken": broken}
+
+
+def score_corrections(suggestions: list[dict], structure: dict, results: dict, answer: str, settings: Settings,
+                      lookalike: dict | None = None) -> dict:
     """제안을 복사본에 하나씩 / 전부 적용해 정답과의 글자 차이 변화를 잰다. [규칙 2] 원본 results 는 바꾸지 않는다."""
     before = char_errors(answer, ocr_text(structure, results, settings))
     good = bad = neutral = 0
@@ -162,14 +185,18 @@ def score_corrections(suggestions: list[dict], structure: dict, results: dict, a
     all_applied = copy.deepcopy(results)
     for s in suggestions:
         core.apply_to_result(all_applied[s["block_id"]], s["id"], s["wrong"], s["right"])
-    after = char_errors(answer, ocr_text(structure, all_applied, settings))
+    after_text = ocr_text(structure, all_applied, settings)
+    after = char_errors(answer, after_text)
     n = len(squeeze(answer))
-    return {"good": good, "bad": bad, "neutral": neutral, "errors_before": before, "errors_after": after,
-            "cer_before": round(before / n * 100, 2), "cer_after": round(after / n * 100, 2)}
+    score = {"good": good, "bad": bad, "neutral": neutral, "errors_before": before, "errors_after": after,
+             "cer_before": round(before / n * 100, 2), "cer_after": round(after / n * 100, 2)}
+    if lookalike:
+        score["lookalike"] = lookalike_score(ocr_text(structure, results, settings), after_text, lookalike)
+    return score
 
 
 def evaluate_model(model: str, ocr: dict, answers: list[dict], base: Settings) -> dict:
-    """모델 하나로 문서 5개를 요약·교정하고 점수를 매긴다."""
+    """모델 하나로 문서들을 요약·교정하고 점수를 매긴다."""
     settings = base.model_copy(update={"OLLAMA_MODEL": model})
     rules_only = model == RULES_ONLY
     ask = (lambda system, user, json_mode=False: "{}") if rules_only else (
@@ -190,7 +217,7 @@ def evaluate_model(model: str, ocr: dict, answers: list[dict], base: Settings) -
 
     for a in answers:
         o = ocr[a["file"]]
-        doc = {"file": a["file"], "scanned": "스캔" in a["file"]}
+        doc = {"file": a["file"], "has_errors": a.get("has_errors", "스캔" in a["file"])}
         if o["status"] != "done":
             doc["error"] = f"OCR 실패 ({o['status']})"
             report["docs"].append(doc)
@@ -220,7 +247,7 @@ def evaluate_model(model: str, ocr: dict, answers: list[dict], base: Settings) -
             doc["correct_seconds"] = round(time.perf_counter() - start, 1)
             doc["suggestions"] = out["suggestions"]
             doc["rejected"] = out["rejected"]
-            doc["correction"] = score_corrections(out["suggestions"], structure, results, a["text"], settings)
+            doc["correction"] = score_corrections(out["suggestions"], structure, results, a["text"], settings, a.get("lookalike"))
         except LLMError as e:
             doc["correct_error"] = str(e)
 
@@ -242,12 +269,13 @@ def evaluate_model(model: str, ocr: dict, answers: list[dict], base: Settings) -
 
 
 def totals(report: dict) -> dict:
-    """모델 하나의 문서 5개 점수를 합친다."""
+    """모델 하나의 문서별 점수를 합친다."""
     docs = [d for d in report["docs"] if "error" not in d]
     summed = [d for d in docs if "summary" in d]
     corr = [d for d in docs if "correction" in d]
-    scanned = [d for d in corr if d["scanned"]]
-    digital = [d for d in corr if not d["scanned"]]
+    scanned = [d for d in corr if d["has_errors"]]  # 정답과 다른 글자(OCR 오타 등)가 있어 고쳐야 하는 문서
+    digital = [d for d in corr if not d["has_errors"]]  # 고칠 것이 없는 문서 (여기 낸 제안은 모두 불필요)
+    look = [d["correction"]["lookalike"] for d in corr if "lookalike" in d["correction"]]
     avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None  # noqa: E731
     found = sum(len(d["facts_found"]) for d in summed)
     total = sum(d["facts_total"] for d in summed)
@@ -266,11 +294,14 @@ def totals(report: dict) -> dict:
         "neutral": sum(d["correction"]["neutral"] for d in corr),
         "scan_errors": f"{err_before}→{err_after}" if scanned else "-",
         "digital_needless": sum(len(d["suggestions"]) for d in digital),
+        "lookalike": (f"{sum(x['fixed'] for x in look)}/{sum(x['total'] for x in look)}"
+                      + (f", 망가뜨림 {sum(len(x['broken']) for x in look)}" if any(x["broken"] for x in look) else "")) if look else "-",
         "failures": sum(1 for d in report["docs"] if any(k in d for k in ("error", "summary_error", "correct_error"))),
     }
 
 
-def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict], base: Settings, started: datetime) -> None:
+def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict], base: Settings, started: datetime,
+                  summary_rule: str | None = None) -> None:
     (out / "모델별").mkdir(parents=True, exist_ok=True)
     for r in reports:
         safe = re.sub(r"[^\w.-]+", "_", r["model"]).strip("_") or "model"
@@ -283,7 +314,7 @@ def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict]
     with open(out / "상세.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["모델", "문서", "요약 시간(s)", "핵심 사실", "빠진 사실", "원문에 없는 숫자", "교정 시간(s)", "제안 수",
-                    "맞게 고침", "잘못 고침", "효과 없음", "버린 제안", "CER 전(%)", "CER 후(%)", "오류"])
+                    "맞게 고침", "잘못 고침", "효과 없음", "버린 제안", "CER 전(%)", "CER 후(%)", "O·l→0·1 고침", "망가뜨린 영문자", "오류"])
         for r in reports:
             for d in r["docs"]:
                 c = d.get("correction") or {}
@@ -292,31 +323,35 @@ def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict]
                             ", ".join(d.get("facts_missing", [])), ", ".join(d.get("invented_numbers", [])),
                             d.get("correct_seconds", ""), len(d.get("suggestions", [])), c.get("good", ""), c.get("bad", ""),
                             c.get("neutral", ""), d.get("rejected", ""), c.get("cer_before", ""), c.get("cer_after", ""),
+                            f"{c['lookalike']['fixed']}/{c['lookalike']['total']}" if "lookalike" in c else "",
+                            ", ".join(c["lookalike"]["broken"]) if "lookalike" in c else "",
                             d.get("error") or d.get("summary_error") or d.get("correct_error") or r.get("error", "")])
 
     # 요약표.md: 한눈에 보는 표 + 문서별 요약문 + 교정 제안 목록
     lines = [f"# LLM 모델 비교 결과 ({started:%Y-%m-%d %H:%M})", "",
              f"- 문서 {len(answers)}개, 청크 {base.LLM_CHUNK_CHARS}자, 교정 유사도 기준 {base.LLM_CORRECTION_MIN_SIMILARITY}",
-             "- OCR 처리 시간: " + ", ".join(f"{f} {o['seconds']}s" for f, o in ocr.items()), "",
+             "- OCR 처리 시간: " + ", ".join(f"{f} {o['seconds']}s" for f, o in ocr.items()),
+             f"- 요약 프롬프트: {'기존 + 추가 규칙 「' + summary_rule + '」' if summary_rule else '기존 그대로 (app/assist/core.py)'}", "",
              "## 한눈에 보기", "",
-             "| 모델 | 첫 로딩(s) | 요약(s/문서) | 핵심 사실 | 지어낸 숫자 | 교정(s/문서) | 제안 | 맞게 고침 | 잘못 고침 | 효과 없음 | 스캔 문서 틀린 글자 (교정 전→후) | 디지털 문서 불필요 제안 | 실패 |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| 모델 | 첫 로딩(s) | 요약(s/문서) | 핵심 사실 | 지어낸 숫자 | 교정(s/문서) | 제안 | 맞게 고침 | 잘못 고침 | 효과 없음 | 오류 있는 문서 틀린 글자 (교정 전→후) | 오류 없는 문서 불필요 제안 | 숫자 자리 O·l→0·1 | 실패 |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in reports:
         if "error" in r:
-            lines.append(f"| {r['model']} | 실패: {r['error']} |" + " |" * 11)
+            lines.append(f"| {r['model']} | 실패: {r['error']} |" + " |" * 12)
             continue
         t = totals(r)
         dash = lambda v: "-" if v is None else v  # noqa: E731
         facts = f"{t['facts']} ({t['facts_pct']}%)" if t["facts_pct"] is not None else "-"
         lines.append(f"| {r['model']} | {dash(t['load_seconds'])} | {dash(t['summary_seconds'])} | {facts} | {dash(t['invented'])} | "
                      f"{dash(t['correct_seconds'])} | {t['suggestions']} | {t['good']} | {t['bad']} | {t['neutral']} | "
-                     f"{t['scan_errors']} | {t['digital_needless']} | {t['failures']} |")
+                     f"{t['scan_errors']} | {t['digital_needless']} | {t['lookalike']} | {t['failures']} |")
     lines += ["", "읽는 법",
               "- **핵심 사실**: 요약에 날짜·금액 같은 중요한 내용이 몇 개 들어갔나 (높을수록 좋음)",
               "- **지어낸 숫자**: 요약에 나왔지만 원문에 없는 숫자 개수 (0 이어야 좋음)",
               "- **맞게/잘못 고침**: 교정 제안을 하나씩 적용했을 때 정답에 가까워졌나/멀어졌나. **잘못 고침이 적은 것이 더 중요**",
-              "- **스캔 문서 틀린 글자**: 스캔 문서 정답 대비 틀린 글자 수. 표 칸 순서 차이도 포함돼서 0 이 될 수는 없음",
-              "- **디지털 문서 불필요 제안**: 오타가 없는 문서에 낸 제안 (0 이어야 좋음)",
+              "- **오류 있는 문서 틀린 글자**: 고칠 글자가 있는 문서(스캔본·06 숫자영문혼동)의 정답 대비 틀린 글자 수. 표 칸 순서 차이도 포함돼서 0 이 될 수는 없음",
+              "- **오류 없는 문서 불필요 제안**: 오타가 없는 디지털 문서에 낸 제안 (0 이어야 좋음)",
+              "- **숫자 자리 O·l→0·1**: 06 문서에서 숫자 자리에 잘못 들어간 O·l 을 고친 수 / 전체. \"망가뜨림\"은 OCR·OLED·김OO 같은 진짜 영문자를 바꾼 수",
               f"- **{RULES_ONLY}**: LLM 없이 코드 규칙만으로 낸 제안. 모델 점수는 이것보다 나아야 의미가 있음", ""]
     for a in answers:
         lines += [f"## {a['file']}", "", f"> {a['purpose']}", "", f"핵심 사실: {', '.join(a['key_facts'])}", ""]
@@ -330,6 +365,10 @@ def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict]
                               + (f", 빠짐: {', '.join(d['facts_missing'])}" if d["facts_missing"] else "")
                               + (f", 원문에 없는 숫자: {', '.join(d['invented_numbers'])}" if d["invented_numbers"] else "") + ")",
                           "", d["summary"] or "(빈 요약)"]
+            look = (d.get("correction") or {}).get("lookalike")
+            if look:
+                lines += ["", f"**숫자 자리 O·l→0·1**: {look['fixed']}/{look['total']} 고침"
+                              + (f", 망가뜨린 영문자: {', '.join(look['broken'])}" if look["broken"] else ", 영문자는 그대로")]
             if d.get("suggestions"):
                 lines += ["", "**교정 제안**", "", "| 위치 | 틀린 글자 | 고친 글자 | 결과 |", "|---|---|---|---|"]
                 lines += [f"| {s['id']} | {s['wrong']} | {s['right']} | {s['effect']} |" for s in d["suggestions"]]
@@ -343,17 +382,61 @@ def write_outputs(out: Path, reports: list[dict], ocr: dict, answers: list[dict]
 # ---------------------------------------------------------------------
 
 
+def rescore(result_dir: Path, docs_dir: Path, answers: list[dict], base: Settings) -> None:
+    """
+    이미 끝난 비교 결과(모델별/*.json)의 교정 제안으로 점수만 다시 매긴다. LLM 은 다시 부르지 않는다.
+    채점 방식을 고쳤을 때 1시간 걸리는 비교를 처음부터 다시 돌리지 않기 위해서다. OCR 은 결과가 늘 같아서 다시 돌린다.
+    """
+    md = (result_dir / "요약표.md").read_text(encoding="utf-8")
+    started = datetime.strptime(re.search(r"\((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", md).group(1), "%Y-%m-%d %H:%M")
+    rule = re.search(r"추가 규칙 「(.+)」", md)
+    order = [line.split("|")[1].strip() for line in md.splitlines() if line.startswith("| ") and not line.startswith("| 모델")]
+    reports = [json.loads(f.read_text(encoding="utf-8")) for f in (result_dir / "모델별").glob("*.json")]
+    reports.sort(key=lambda r: order.index(r["model"]) if r["model"] in order else len(order))
+    by_file = {a["file"]: a for a in answers}
+    work = Path(tempfile.mkdtemp(prefix="ocr-compare-"))
+    try:
+        ocr = run_ocr(docs_dir, answers, work)
+        for r in reports:
+            for d in r["docs"]:
+                a, o = by_file.get(d["file"]), ocr.get(d["file"])
+                if a and o and o["structure"] and "suggestions" in d:
+                    d["correction"] = score_corrections(d["suggestions"], o["structure"], o["results"], a["text"], base,
+                                                        a.get("lookalike"))
+            print(f"  다시 채점: {r['model']}")
+        write_outputs(result_dir, reports, ocr, answers, base, started, rule.group(1) if rule else None)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print(f"결과 → {result_dir}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="LLM 모델 요약·교정 비교")
     parser.add_argument("--docs", type=Path, required=True, help="make_docs.py 로 만든 문서 + answers.json 이 있는 폴더")
     parser.add_argument("--models", nargs="*", help="비교할 모델 (ollama list 이름). 안 주면 설치된 모델 전부")
     parser.add_argument("--out", type=Path, help="결과 폴더 (기본: 문서 폴더/비교결과_날짜시각)")
+    parser.add_argument("--summary-rule", help="요약 프롬프트에 이 실행에서만 더할 규칙 한 줄 (소스는 안 바뀜)")
+    parser.add_argument("--rescore", type=Path, nargs="+", metavar="결과폴더",
+                        help="이미 끝난 결과 폴더의 교정 점수만 다시 매기기 (LLM 다시 안 부름)")
     args = parser.parse_args()
+
+    if args.rescore:
+        docs_dir = args.docs.resolve()
+        answers = json.loads((docs_dir / "answers.json").read_text(encoding="utf-8"))
+        for result_dir in args.rescore:
+            rescore(result_dir.resolve(), docs_dir, answers, Settings())
+        return
+
+    if args.summary_rule:
+        # core.summarize 는 실행할 때 core.SUMMARY_* 를 읽으므로, 이 프로세스 안에서만 바꿔 끼우면 된다
+        for name in ("SUMMARY_SYSTEM", "SUMMARY_PART_SYSTEM", "SUMMARY_COMBINE_SYSTEM"):
+            setattr(core, name, getattr(core, name) + "\n- " + args.summary_rule)
 
     started = datetime.now()
     docs_dir = args.docs.resolve()
     answers = json.loads((docs_dir / "answers.json").read_text(encoding="utf-8"))
-    out = (args.out or docs_dir / f"비교결과_{started:%Y-%m-%d_%H%M}").resolve()
+    suffix = "_프롬프트수정" if args.summary_rule else ""
+    out = (args.out or docs_dir / f"비교결과_{started:%Y-%m-%d_%H%M}{suffix}").resolve()
     if out == ROOT or ROOT in out.parents:
         # 실행 결과가 git 에 섞이지 않도록 프로젝트 폴더 안에는 쓰지 않는다
         parser.error(f"결과 폴더는 프로젝트 밖이어야 합니다: {out}")
@@ -372,8 +455,8 @@ def main():
         reports = [evaluate_model(RULES_ONLY, ocr, answers, base)]
         for model in models:
             reports.append(evaluate_model(model, ocr, answers, base))
-            write_outputs(out, reports, ocr, answers, base, started)  # 모델 하나 끝날 때마다 저장 (중간에 멈춰도 남게)
-        write_outputs(out, reports, ocr, answers, base, started)
+            write_outputs(out, reports, ocr, answers, base, started, args.summary_rule)  # 모델 하나 끝날 때마다 저장 (중간에 멈춰도 남게)
+        write_outputs(out, reports, ocr, answers, base, started, args.summary_rule)
     finally:
         shutil.rmtree(work, ignore_errors=True)  # OCR 중간 파일은 지운다
     print(f"\n결과 → {out}")
