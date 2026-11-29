@@ -42,6 +42,20 @@ def test_validate_suggestion(item, ok):
     assert (core.validate_suggestion(item, UNITS, 0.6) is None) == ok
 
 
+# 위 UNITS 는 다른 테스트(제안 순서·규칙 제안)도 같이 써서, 숫자 테스트용 조각은 따로 둔다
+YEAR_UNITS = {"y": {"id": "y", "block_id": "p1-b001", "text": "2025년 141만 명, 2O26년 계획"}}
+
+
+@pytest.mark.parametrize("wrong, right, ok", [
+    # [규칙 2] 이미 숫자인 글자를 다른 숫자로 바꾸면 내용 추측이다 (실제 LLM 이 "문맥상 2023년" 이라며 낸 제안)
+    ("2025년", "2023년", False),
+    ("2O26년", "2026년", True),  # 숫자 자리의 영문자 O → 0 은 그대로 허용
+])
+def test_validate_suggestion_keeps_real_digits(wrong, right, ok):
+    item = {"id": "y", "wrong": wrong, "right": right}
+    assert (core.validate_suggestion(item, YEAR_UNITS, 0.6) is None) == ok
+
+
 @pytest.mark.parametrize("text, expected", [
     ("미국나스닥1DD+15%", [("1DD", "100")]),
     ("가격 5OO원, 1O5번", [("5OO", "500"), ("1O5", "105")]),
