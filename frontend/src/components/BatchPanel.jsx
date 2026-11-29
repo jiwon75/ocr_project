@@ -16,6 +16,11 @@
  * 앞 파일이 끝난 뒤에 다음 파일을 올리므로 워커 하나가 한 파일에 집중한다.
  * 그 대신 변환 중에 이 화면을 벗어나면 아직 안 올린 파일은 올라가지 않는다 (이미 올린 파일은 서버에서 계속 처리됨).
  * 그래서 변환 중에는 결과 화면 링크를 새 탭으로 열고, 창을 닫으려 하면 브라우저가 한 번 묻게 한다.
+ *
+ * [목록을 주소에 남기는 이유]
+ * 올린 파일의 doc_id 는 주소에 /?batch=id1,id2 로 남긴다 (onIds). 결과 화면(/documents/id?batch=id1,id2)에 갔다가
+ * 뒤로 가기나 [← 일괄 변환 목록] 으로 돌아오면, 메모리의 파일 목록은 사라졌어도 docIds 로 목록을 다시 그린다.
+ * 이때는 파일을 올리지 않고 서버에 상태만 물어본다.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
@@ -38,11 +43,11 @@ const FINISHED = ['done', 'failed']
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-export default function BatchPanel({ files, onClose, serverReady }) {
+export default function BatchPanel({ files = null, docIds = null, onIds, onClose, serverReady }) {
   // 폴더 안 파일 목록. 경로(하위 폴더 포함) 순으로 정렬하고, 숨김 파일(.DS_Store 등)은 뺀다
   const entries = useMemo(
     () =>
-      files
+      (files ?? [])
         .filter((f) => !f.name.startsWith('.'))
         .map((f) => {
           const path = f.webkitRelativePath || f.name // '폴더/하위/파일.pdf'
@@ -59,7 +64,10 @@ export default function BatchPanel({ files, onClose, serverReady }) {
   // 통과한 파일이 최대 개수 이하면 전부 체크, 더 많으면 사용자가 고른다
   const [selected, setSelected] = useState(() => (usable.length <= MAX_BATCH_FILES ? usable.map((e) => e.path) : []))
   const [language, setLanguage] = useState('auto')
-  const [rows, setRows] = useState(null) // null 이면 고르기 단계, 배열이면 변환 단계
+  // null 이면 고르기 단계, 배열이면 변환 단계. 주소의 docIds 로 열면 바로 변환(결과) 단계
+  const [rows, setRows] = useState(() =>
+    docIds ? docIds.map((id) => ({ path: id, label: '', size: null, state: 'queued', docId: id, status: null, error: '' })) : null,
+  )
   const alive = useRef(true)
 
   useEffect(() => {
@@ -70,14 +78,16 @@ export default function BatchPanel({ files, onClose, serverReady }) {
   }, [])
 
   const running = rows !== null && rows.some((r) => !FINISHED.includes(r.state))
+  // 이 화면이 파일을 올리는 중인지 (docIds 로 다시 연 목록은 상태만 보므로 벗어나도 괜찮다)
+  const sending = files !== null && running
 
   // 변환 중에 창을 닫거나 새로고침하려 하면 브라우저가 "나가시겠습니까?" 를 묻는다
   useEffect(() => {
-    if (!running) return
+    if (!sending) return
     const warn = (e) => e.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [running])
+  }, [sending])
 
   const toggle = (path) =>
     setSelected((s) => (s.includes(path) ? s.filter((p) => p !== path) : s.length < MAX_BATCH_FILES ? [...s, path] : s))
@@ -87,11 +97,48 @@ export default function BatchPanel({ files, onClose, serverReady }) {
     if (alive.current) setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...values } : r)))
   }
 
+  /** 서버 상태 → 화면 값 */
+  const fromStatus = (s) => ({ state: s.status, status: s, label: s.file_name, error: s.status === 'failed' ? s.error?.message ?? '' : '' })
+
+  // 주소(docIds)로 다시 연 목록: 끝나지 않은 파일만 일정 간격으로 상태를 물어본다
+  const idsKey = docIds?.join(',') ?? ''
+  useEffect(() => {
+    if (!idsKey) return
+    const ids = idsKey.split(',')
+    const finished = ids.map(() => false)
+    let stop = false
+    ;(async () => {
+      while (!stop) {
+        await Promise.all(
+          ids.map(async (id, i) => {
+            if (finished[i]) return
+            try {
+              const s = await api.status(id)
+              if (stop) return
+              const v = fromStatus(s)
+              if (FINISHED.includes(v.state)) finished[i] = true
+              patch(i, v)
+            } catch (err) {
+              finished[i] = true
+              if (!stop) patch(i, { state: 'failed', error: `상태 확인 실패: ${err.message}` })
+            }
+          }),
+        )
+        if (finished.every(Boolean)) return
+        await sleep(STATUS_POLL_MS)
+      }
+    })()
+    return () => {
+      stop = true
+    }
+  }, [idsKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const start = async () => {
     // 목록에 보이는 순서대로 변환한다 (체크한 순서가 아니라)
     const picked = usable.filter((e) => selected.includes(e.path))
     setRows(picked.map((e) => ({ path: e.path, label: e.label, size: e.file.size, state: 'waiting', docId: null, status: null, error: '' })))
 
+    const uploaded = [] // 올린 파일의 doc_id. 주소(?batch=)에 남긴다
     for (let i = 0; i < picked.length; i++) {
       if (!alive.current) return
       patch(i, { state: 'uploading' })
@@ -99,6 +146,8 @@ export default function BatchPanel({ files, onClose, serverReady }) {
       try {
         docId = (await api.upload(picked[i].file, language)).doc_id
         patch(i, { docId, state: 'queued' })
+        uploaded.push(docId)
+        onIds?.([...uploaded])
       } catch (err) {
         patch(i, { state: 'failed', error: `업로드 실패: ${err.message}` })
         continue // 다음 파일로
@@ -109,7 +158,7 @@ export default function BatchPanel({ files, onClose, serverReady }) {
         if (!alive.current) return
         try {
           const s = await api.status(docId)
-          patch(i, { state: s.status, status: s, error: s.status === 'failed' ? s.error?.message ?? '' : '' })
+          patch(i, { ...fromStatus(s), label: picked[i].label })
           if (FINISHED.includes(s.status)) break
         } catch (err) {
           patch(i, { state: 'failed', error: `상태 확인 실패: ${err.message}` })
@@ -192,11 +241,16 @@ export default function BatchPanel({ files, onClose, serverReady }) {
   // ---------------- 2) 변환 ----------------
   const doneCount = rows.filter((r) => r.state === 'done').length
   const failedCount = rows.filter((r) => r.state === 'failed').length
+  const batchIds = rows.filter((r) => r.docId).map((r) => r.docId) // 결과 화면에서 이 목록으로 돌아오고, 파일끼리 넘겨 볼 때 쓴다
   return (
     <section className="card batch">
-      <h2>📁 {folderName} — 차례대로 변환</h2>
-      {running ? (
+      <h2>{folderName ? `📁 ${folderName} — 차례대로 변환` : '📁 일괄 변환 결과'}</h2>
+      {sending ? (
         <p className="hint">변환이 끝날 때까지 이 화면에 있어 주세요. 다른 메뉴로 가면 아직 안 올린 파일은 변환되지 않습니다. 결과 화면은 새 탭으로 열립니다.</p>
+      ) : running ? (
+        <p className="batch-guide">
+          <span>처리 중인 파일이 있습니다. 끝나면 자동으로 바뀝니다.</span>
+        </p>
       ) : (
         <p className="batch-guide">
           <span>
@@ -206,10 +260,10 @@ export default function BatchPanel({ files, onClose, serverReady }) {
       )}
       <ol className="batch-rows">
         {rows.map((r, i) => (
-          <BatchRow key={r.path} index={i} row={r} />
+          <BatchRow key={r.path} index={i} row={r} batchIds={batchIds} newTab={sending} />
         ))}
       </ol>
-      {!running && (
+      {!sending && (
         <div className="batch-buttons end">
           <Link to="/board" className="button-like">
             변환 결과 게시판
@@ -224,11 +278,13 @@ export default function BatchPanel({ files, onClose, serverReady }) {
 }
 
 /** 파일 한 개의 진행 상태와 결과 */
-function BatchRow({ index, row }) {
+function BatchRow({ index, row, batchIds, newTab }) {
   const [preview, setPreview] = useState(null) // null: 안 열림, '': 불러오는 중
   const s = row.status
   const progress = s?.progress
-  const blank = { target: '_blank', rel: 'noopener noreferrer' } // 변환 중인 이 화면을 유지하려고 새 탭으로 연다
+  // 올리는 중에는 이 화면을 유지하려고 새 탭으로 연다. 다 올린 뒤에는 같은 탭에서 열고, 결과 화면의 [← 일괄 변환 목록] 으로 돌아온다
+  const linkProps = newTab ? { target: '_blank', rel: 'noopener noreferrer' } : {}
+  const resultUrl = `/documents/${row.docId}?batch=${batchIds.join(',')}`
 
   const togglePreview = async () => {
     if (preview !== null) return setPreview(null)
@@ -245,8 +301,8 @@ function BatchRow({ index, row }) {
     <li className={`batch-row ${row.state}`}>
       <div className="batch-row-head">
         <span className="batch-no">{index + 1}</span>
-        <span className="batch-path">{row.label}</span>
-        <small>{sizeText(row.size)}</small>
+        <span className="batch-path">{row.label || '불러오는 중...'}</span>
+        {row.size !== null && <small>{sizeText(row.size)}</small>}
         <span className={`batch-state ${row.state}`}>
           {STATE_LABELS[row.state] ?? row.state}
           {row.state === 'processing' && progress?.total > 0 && ` ${progress.done}/${progress.total}`}
@@ -267,8 +323,8 @@ function BatchRow({ index, row }) {
           </strong>
           <p>{row.error || '알 수 없는 오류'}</p>
           {row.docId && (
-            <Link to={`/documents/${row.docId}`} {...blank}>
-              자세히 보기 ↗
+            <Link to={resultUrl} {...linkProps}>
+              자세히 보기{newTab && ' ↗'}
             </Link>
           )}
         </div>
@@ -281,8 +337,8 @@ function BatchRow({ index, row }) {
             {s?.failed_blocks > 0 && <span className="danger-text"> · 추출 실패 블록 {s.failed_blocks}개</span>}
           </span>
           <button onClick={togglePreview}>{preview === null ? '텍스트 미리보기' : '미리보기 닫기'}</button>
-          <Link to={`/documents/${row.docId}`} className="button-like" {...blank}>
-            결과 화면 ↗
+          <Link to={resultUrl} className="button-like" {...linkProps}>
+            결과 화면{newTab && ' ↗'}
           </Link>
           {preview !== null && <pre className="batch-preview">{preview === '' ? '불러오는 중...' : preview}</pre>}
         </div>

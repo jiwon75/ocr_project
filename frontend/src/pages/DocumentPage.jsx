@@ -9,15 +9,17 @@
  *
  * [폴더 선택 일괄 변환]
  * 업로드 화면에서 폴더를 고르면 folderFiles 에 그 폴더의 파일 목록이 들어가고, UploadPanel 대신 BatchPanel 이 보인다.
- * BatchPanel 이 고르기 → 차례대로 업로드·상태 확인을 직접 한다. 주소는 / 그대로다.
+ * BatchPanel 이 고르기 → 차례대로 업로드·상태 확인을 직접 한다.
+ * 올린 파일의 doc_id 는 주소에 /?batch=id1,id2 로 남긴다. 결과 화면(/documents/id?batch=id1,id2)에서는
+ * 위쪽 막대(BatchNav)로 일괄 변환 목록에 돌아가거나 이전/다음 파일 결과로 넘어갈 수 있다.
  *
  * [왜 이렇게 나눴는지]
  * "지금 어느 화면인지, 어떤 문서인지" 같은 상태는 이 파일 한 곳에서만 들고 있고,
  * 아래 컴포넌트(UploadPanel/ProgressPanel/ResultView)는 받은 값을 그리기만 한다.
  * 상태가 여러 곳에 흩어지면 서로 어긋나는 버그가 생기기 쉽기 때문이다.
  */
-import { useCallback, useEffect, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router'
 import { api } from '../api/client'
 import { STATUS_POLL_MS } from '../config'
 import BatchPanel from '../components/BatchPanel'
@@ -32,6 +34,9 @@ export default function DocumentPage({ serverReady, docId = null }) {
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
   const [folderFiles, setFolderFiles] = useState(null) // 폴더 선택으로 고른 파일 목록 (null 이면 단일 업로드 화면)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const batchParam = searchParams.get('batch') ?? ''
+  const batchIds = useMemo(() => batchParam.split(',').filter(Boolean), [batchParam])
 
   // 다른 파일 올리기: 업로드 화면(/)으로. 주소가 바뀌면 App 이 새 화면을 그려서 상태도 처음부터 시작한다
   const reset = () => navigate('/')
@@ -93,15 +98,64 @@ export default function DocumentPage({ serverReady, docId = null }) {
     await loadBlocks(docId)
   }
 
+  const closeBatch = () => {
+    setFolderFiles(null)
+    navigate('/')
+  }
+
   return (
     <>
-      {!docId && !folderFiles && <UploadPanel onUpload={upload} onFolder={setFolderFiles} busy={uploading} serverReady={serverReady} />}
-      {!docId && folderFiles && <BatchPanel files={folderFiles} onClose={() => setFolderFiles(null)} serverReady={serverReady} />}
+      {docId && batchIds.length > 0 && <BatchNav docId={docId} batchIds={batchIds} />}
+      {!docId && folderFiles && (
+        <BatchPanel
+          files={folderFiles}
+          onIds={(ids) => setSearchParams({ batch: ids.join(',') }, { replace: true })}
+          onClose={closeBatch}
+          serverReady={serverReady}
+        />
+      )}
+      {/* 결과 화면에서 돌아왔을 때: 메모리의 파일 목록은 없지만 주소의 doc_id 로 목록을 다시 그린다 */}
+      {!docId && !folderFiles && batchIds.length > 0 && (
+        <BatchPanel key={batchParam} docIds={batchIds} onClose={closeBatch} serverReady={serverReady} />
+      )}
+      {!docId && !folderFiles && batchIds.length === 0 && <UploadPanel onUpload={upload} onFolder={setFolderFiles} busy={uploading} serverReady={serverReady} />}
       {docId && status && status.status !== 'done' && <ProgressPanel status={status} onReset={reset} />}
       {docId && status?.status === 'done' && data && (
         <ResultView docId={docId} data={data} fileName={status.file_name} onRetry={retry} onEdit={edit} onReset={reset} onReload={() => loadBlocks(docId)} />
       )}
       {error && <p className="error">{error}</p>}
     </>
+  )
+}
+
+/** 일괄 변환으로 연 결과 화면 위쪽 막대: 목록으로 돌아가기, 이전/다음 파일 결과 */
+function BatchNav({ docId, batchIds }) {
+  const i = batchIds.indexOf(docId)
+  const q = `?batch=${batchIds.join(',')}`
+  const prev = i > 0 ? batchIds[i - 1] : null
+  const next = i >= 0 && i < batchIds.length - 1 ? batchIds[i + 1] : null
+  return (
+    <nav className="batch-nav">
+      <Link to={`/${q}`} className="button-like">
+        ← 일괄 변환 목록
+      </Link>
+      {i >= 0 && (
+        <span>
+          일괄 변환 {i + 1}/{batchIds.length}번째 파일
+        </span>
+      )}
+      <span className="batch-nav-move">
+        {prev && (
+          <Link to={`/documents/${prev}${q}`} className="button-like">
+            ‹ 이전 파일
+          </Link>
+        )}
+        {next && (
+          <Link to={`/documents/${next}${q}`} className="button-like">
+            다음 파일 ›
+          </Link>
+        )}
+      </span>
+    </nav>
   )
 }
