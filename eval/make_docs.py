@@ -1,8 +1,8 @@
 """
 [이 파일이 하는 일]
-모델 비교(OCR·LLM 요약·교정·청킹)에 쓸 가상 문서 5개와 정답(answers.json)을 만든다.
+모델 비교(OCR·LLM 요약·교정·청킹)에 쓸 가상 문서 12개와 정답(answers.json)을 만든다.
 
-  python eval/make_docs.py                     → eval/docs/ 에 문서 5개 + answers.json
+  python eval/make_docs.py                     → eval/docs/ 에 문서 12개 + answers.json
   python eval/make_docs.py --out "저장할 폴더"   → 원하는 폴더에 (예: 바탕화면 폴더)
 
 [왜 이렇게 만들었는지]
@@ -103,6 +103,51 @@ class Writer:
         self.y += 12
         self.answer.append("\n".join("\t".join(r) for r in rows))
 
+    def page_break(self):
+        """다음 내용을 새 페이지에서 시작한다 (공문처럼 여러 쪽 문서를 만들 때)."""
+        self._new_page()
+
+    def two_columns(self, left: list[str], right: list[str], size: float = 10, gap_x: float = 22):
+        """
+        2단 편집. 왼쪽 단 문단들 → 오른쪽 단 문단들 순서로 정답에 넣는다 (사람이 읽는 순서).
+        읽기 순서(XY-cut)가 왼쪽 단을 끝까지 읽고 오른쪽으로 넘어가는지 확인하려는 용도라서 한 페이지 안에 다 들어가야 한다.
+        """
+        col_w = (W - 2 * MARGIN - gap_x) / 2
+        top = self.y
+
+        def draw(paras: list[str], x: float) -> float:
+            y = top
+            for p in paras:
+                for line in self._wrap(p, size, col_w):
+                    self.page.insert_text((x, y + size), line, fontname="kr", fontsize=size)
+                    y += size * 1.6
+                y += 7
+            return y
+
+        bottom = max(draw(left, MARGIN), draw(right, MARGIN + col_w + gap_x))
+        assert bottom < H - MARGIN, "2단 내용이 한 페이지를 넘음"
+        self.y = bottom + 8
+        self.answer.extend(left + right)
+
+    def merged_table(self, cells: list[tuple[int, int, int, int, str]], n_rows: int, widths: list[float], size: float = 9.5):
+        """
+        병합 셀이 있는 표. cells = [(행, 열, 행 병합 수, 열 병합 수, 글자), ...]
+        정답은 서비스의 .txt 규칙(merge.table_to_tsv)과 같게: 병합된 칸은 맨 왼쪽 위 칸에만 글자, 가려진 칸은 빈칸.
+        """
+        row_h = size * 2.4
+        self._ensure(row_h * n_rows)
+        xs = [MARGIN + sum(widths[:i]) for i in range(len(widths) + 1)]
+        grid = [[""] * len(widths) for _ in range(n_rows)]
+        for r, c, rs, cs, text in cells:
+            rect = pymupdf.Rect(xs[c], self.y + r * row_h, xs[c + cs], self.y + (r + rs) * row_h)
+            self.page.draw_rect(rect, color=(0, 0, 0), fill=(0.9, 0.9, 0.9) if r == 0 else None, width=0.6)
+            assert FONT.text_length(text, size) < rect.width - 6, f"칸 글자가 넘침: {text}"
+            tx = rect.x0 + (rect.width - FONT.text_length(text, size)) / 2
+            self.page.insert_text((tx, rect.y0 + rect.height / 2 + size * 0.38), text, fontname="kr", fontsize=size)
+            grid[r][c] = text
+        self.y += row_h * n_rows + 12
+        self.answer.append("\n".join("\t".join(row) for row in grid))
+
     def pdf_bytes(self) -> bytes:
         self.doc.subset_fonts()  # 쓴 글자만 남겨 파일 크기를 줄인다 (한글 글꼴 전체는 수 MB)
         return self.doc.tobytes(garbage=3, deflate=True)
@@ -127,6 +172,20 @@ def scan_like(page: pymupdf.Page, seed: int, dpi: int = 150, blur: float = 0.7, 
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=55)  # JPEG 압축 흔적
     return Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
+
+
+def photo_like(page: pymupdf.Page, seed: int, angle: float = 2.5) -> Image.Image:
+    """
+    휴대폰으로 찍은 사진 흉내: 스캔보다 더 기울고, 한쪽이 어두운 그림자(조명 차이)가 진다.
+    스캔기와 달리 사진은 조명이 고르지 않아서, 어두운 쪽 글자의 대비가 낮아지는 경우를 재현한다.
+    """
+    img = scan_like(page, seed=seed, dpi=130, blur=0.6, noise=12, angle=angle)
+    arr = np.asarray(img).astype(np.float32)
+    h, w = arr.shape[:2]
+    # 왼쪽 위는 밝고 오른쪽 아래로 갈수록 최대 35% 어두워지는 그림자
+    shade = 1 - 0.35 * (np.linspace(0, 1, w)[None, :] * 0.6 + np.linspace(0, 1, h)[:, None] * 0.4)
+    arr = arr * shade[:, :, None]
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
 
 
 def images_to_pdf(images: list[Image.Image]) -> bytes:
@@ -426,13 +485,147 @@ def doc7_long_plan():
 
 
 # ---------------------------------------------------------------------
+# 추가 문서 (08~12): 실제로 OCR 을 거치는 스캔·사진 문서를 늘려 OCR 모델 비교가 문서 3개에 좌우되지 않게 한다
+# ---------------------------------------------------------------------
+
+
+def doc8_newsletter():
+    w = Writer()
+    w.title("샘플테크 사내 소식지 12월호")
+    w.text("2026년 12월 1일 발행 · 홍보팀", 10, center=True, gap=14)
+    left = [
+        "[새 사옥 이전 안내] 판교 신사옥 이전이 2027년 2월 14일로 확정되었습니다. 이전 대상은 연구소와 영업본부 "
+        "두 조직으로 약 340명이며, 이삿짐 포장은 2월 10일부터 시작합니다.",
+        "새 사옥은 지상 12층 규모로 층마다 회의실이 6개씩 있고, 지하 2층에는 직원 전용 주차장 180면이 마련됩니다. "
+        "출입증은 1월 중 개인별로 새로 발급할 예정입니다.",
+        "[사내 동호회 지원 확대] 내년부터 동호회 지원금이 1인당 월 2만 원에서 3만 원으로 오릅니다. "
+        "현재 등록된 동호회는 축구, 독서, 사진 등 모두 9개입니다.",
+    ]
+    right = [
+        "[연말 봉사 활동] 지난 11월 22일 임직원 48명이 지역 아동센터 3곳을 찾아 겨울 이불과 학용품을 전달했습니다. "
+        "모금액은 모두 620만 원이었으며 회사가 같은 금액을 더해 기부했습니다.",
+        "[건강검진 마감 임박] 올해 건강검진을 아직 받지 않은 직원은 12월 20일까지 지정 병원에서 받아야 합니다. "
+        "미수검자는 현재 57명입니다.",
+        "[이달의 우수 사원] 고객지원팀 정하늘 매니저가 고객 만족도 98점을 기록해 이달의 우수 사원으로 선정되었습니다.",
+    ]
+    w.two_columns(left, right)
+    img = scan_like(w.doc[0], seed=8, dpi=130, blur=0.7, noise=16, angle=-0.5)
+    facts = ["2027년 2월 14일", "340명", "180면", "3만 원", "48명", "620만 원", "12월 20일", "57명", "98점"]
+    return "08_사내소식지_2단_스캔.pdf", images_to_pdf([img]), w.answer, facts, "스캔 PDF 1쪽, 2단 편집. 읽기 순서(왼쪽 단 → 오른쪽 단)와 2단 OCR"
+
+
+def doc9_receipt():
+    w = Writer()
+    w.title("샘플마트 판교점", 16)
+    w.text("영수증", 12, center=True, gap=10)
+    w.text("사업자번호 123-45-67890 | 대표 홍길동", 9.5, gap=4)
+    w.text("경기도 성남시 분당구 샘플로 42 | 031-123-4567", 9.5, gap=4)
+    w.text("거래일시 2026-11-28 18:42 | 영수증번호 0042-1128-0315", 9.5, gap=10)
+    w.table([["품목", "수량", "단가", "금액"],
+             ["유기농 우유 1L", "2", "3,200", "6,400"],
+             ["식빵", "1", "2,980", "2,980"],
+             ["계란 30구", "1", "8,900", "8,900"],
+             ["사과 1.5kg", "1", "12,800", "12,800"],
+             ["생수 2L x 6", "2", "4,500", "9,000"]], [190, 60, 110, 123])
+    w.table([["합계", "40,080"], ["할인(멤버십)", "-2,000"], ["결제 금액", "38,080"]], [360, 123])
+    w.text("카드 결제 38,080원 (일시불) | 적립 포인트 380점", 9.5, gap=4)
+    w.text("교환·환불은 영수증 지참 시 구매일로부터 14일 이내 가능합니다.", 9.5, gap=4)
+    img = photo_like(w.doc[0], seed=9, angle=2.5)
+    facts = ["2026-11-28", "40,080", "-2,000", "38,080", "380점", "14일", "12,800"]
+    return "09_영수증_사진.png", img, w.answer, facts, "휴대폰 사진 흉내(크게 기울고 한쪽이 어두움). 작은 글자·금액 인식", {"has_errors": True}
+
+
+def doc10_english():
+    w = Writer()
+    w.title("Notice of Annual Network Maintenance")
+    w.text("Sample Cloud Services, Infrastructure Team", 10, center=True, gap=14)
+    w.text("Dear customers, we would like to inform you of our annual network maintenance. During the maintenance window, "
+           "some services may be temporarily unavailable.")
+    w.heading("1. Schedule")
+    w.text("Date: Saturday, December 12, 2026")
+    w.text("Time: 01:00 AM to 05:00 AM (KST), about 4 hours")
+    w.text("Affected regions: Seoul and Busan data centers")
+    w.heading("2. Impact")
+    w.text("Object storage and the web console will be read-only for up to 30 minutes. Virtual machines will keep running, "
+           "but network latency may increase by about 20 ms. Scheduled backups will be moved to 06:00 AM.")
+    w.heading("3. Contact")
+    w.text("If you have any questions, please contact our support desk at support@example.com or call 1588-0000. "
+           "Ticket reference: NET-2026-1212.")
+    img = scan_like(w.doc[0], seed=10, dpi=120, blur=0.75, noise=18, angle=0.6)
+    facts = ["December 12, 2026", "01:00 AM", "05:00 AM", "30 minutes", "20 ms", "06:00 AM", "1588-0000", "NET-2026-1212"]
+    return "10_영문_안내문_스캔.png", img, w.answer, facts, "영어 전용 스캔 이미지. 영어 인식과 자동 언어 판별"
+
+
+def doc11_merged_schedule():
+    w = Writer()
+    w.title("2026년 12월 신입사원 교육 일정표")
+    w.text("인사팀 · 장소는 본관 5층 교육장", 10, center=True, gap=12)
+    # 6행 x 4열. 첫 열 '날짜'는 오전/오후 두 줄을 세로로 합치고, 마지막 행 '수료식'은 가로로 3칸을 합친다
+    cells = [
+        (0, 0, 1, 1, "날짜"), (0, 1, 1, 1, "시간"), (0, 2, 1, 1, "교육 내용"), (0, 3, 1, 1, "강사"),
+        (1, 0, 2, 1, "12월 7일"), (1, 1, 1, 1, "오전"), (1, 2, 1, 1, "회사 소개와 조직 문화"), (1, 3, 1, 1, "김지훈"),
+        (2, 1, 1, 1, "오후"), (2, 2, 1, 1, "정보보안 기초"), (2, 3, 1, 1, "박서준"),
+        (3, 0, 2, 1, "12월 8일"), (3, 1, 1, 1, "오전"), (3, 2, 1, 1, "업무 시스템 실습"), (3, 3, 1, 1, "이하은"),
+        (4, 1, 1, 1, "오후"), (4, 2, 1, 1, "멘토 만남"), (4, 3, 1, 1, "팀별 멘토"),
+        (5, 0, 1, 1, "12월 9일"), (5, 1, 1, 3, "수료식 및 부서 배치 발표"),
+    ]
+    w.merged_table(cells, 6, [100, 70, 200, 113])
+    w.text("교육 대상은 12월 입사자 26명입니다. 교육 기간에는 매일 오전 9시 30분까지 교육장에 도착해야 하며, "
+           "점심은 12층 구내식당에서 제공합니다.")
+    img = scan_like(w.doc[0], seed=11, dpi=130, blur=0.65, noise=14, angle=0.4)
+    facts = ["12월 7일", "12월 8일", "12월 9일", "수료식", "26명", "오전 9시 30분"]
+    return "11_병합셀_일정표_스캔.png", img, w.answer, facts, "병합 셀(세로·가로)이 있는 표 스캔. 표 구조 인식"
+
+
+def doc12_multipage_official():
+    w = Writer()
+    w.title("2027년 지역 디지털 역량 강화 사업 추진 계획")
+    w.text("샘플시청 디지털정책과", 10, center=True, gap=16)
+    sections = [
+        ("1. 추진 배경",
+         ["최근 3년간 우리 시의 디지털 민원 이용률은 2024년 41%에서 2026년 63%로 크게 높아졌다. 그러나 65세 이상 시민의 "
+          "이용률은 같은 기간 12%에서 19%로 늘어나는 데 그쳐 세대 간 격차가 여전히 크다.",
+          "시민 설문(응답자 2,450명)에서도 '온라인 민원 신청 방법을 모른다'는 응답이 38%로 가장 많았다. 이에 따라 "
+          "찾아가는 교육과 상담 창구를 늘리는 방향으로 2027년 사업을 계획한다."]),
+        ("2. 사업 개요",
+         ["사업 기간은 2027년 3월부터 11월까지 9개월이며, 총사업비는 6억 4,000만 원이다. 이 중 시비가 4억 원, "
+          "도비가 2억 4,000만 원이다.",
+          "주요 사업은 세 가지다. 첫째, 경로당·복지관 등 42곳을 찾아가는 디지털 교육을 연 860회 운영한다. 둘째, "
+          "주민센터 15곳에 디지털 민원 도우미 창구를 설치한다. 셋째, 교육 강사 30명을 새로 양성한다."]),
+        ("3. 세부 추진 일정",
+         ["1분기(3월)에는 강사 모집과 교육 과정 개발을 마친다. 2분기(4~6월)에는 찾아가는 교육을 시작하고 도우미 창구 "
+          "15곳 중 8곳을 먼저 연다. 3분기(7~9월)에는 나머지 7곳을 열고, 4분기(10~11월)에는 성과 평가와 다음 해 계획 "
+          "수립을 진행한다.",
+          "중간 점검은 2027년 7월 15일에 실시하며, 이때 교육 만족도가 80점 미만인 과정은 내용을 보완한다."]),
+        ("4. 기대 효과",
+         ["사업이 끝나는 2027년 말까지 65세 이상 시민의 디지털 민원 이용률을 19%에서 30%로 높이는 것이 목표다. "
+          "교육 수료 인원은 연 1만 1,000명으로 예상하며, 민원 창구 방문 대기 시간은 평균 25분에서 15분으로 줄어들 것으로 본다.",
+          "또한 강사 30명 중 20명 이상을 지역 주민으로 뽑아 일자리 창출 효과도 함께 거둔다."]),
+        ("5. 행정 사항",
+         ["사업 담당 부서는 디지털정책과이며, 세부 계획은 2027년 1월 31일까지 확정한다. 관련 문의는 디지털정책과 "
+          "(전화 031-234-5678)로 한다."]),
+    ]
+    for i, (head, paras) in enumerate(sections):
+        if i in (2, 4):  # 3쪽짜리 공문이 되도록 "3. 세부 추진 일정"과 "5. 행정 사항"을 새 쪽에서 시작
+            w.page_break()
+        w.heading(head)
+        for p in paras:
+            w.text(p, 11)
+    images = [scan_like(p, seed=120 + i, dpi=120, blur=0.7, noise=16, angle=0.5 - 0.3 * i) for i, p in enumerate(w.doc)]
+    facts = ["63%", "19%", "2,450명", "38%", "6억 4,000만 원", "42곳", "860회", "15곳", "30명",
+             "2027년 7월 15일", "80점", "30%", "1만 1,000명", "15분", "2027년 1월 31일"]
+    return "12_여러쪽_공문_스캔.pdf", images_to_pdf(images), w.answer, facts, f"스캔 PDF {len(images)}쪽, 숫자가 많은 공문. 여러 쪽 OCR, 긴 문서 요약에서 숫자를 지키는지"
+
+
+# ---------------------------------------------------------------------
 
 
 def main(out: Path = DEFAULT_OUT):
     random.seed(0)
     out.mkdir(parents=True, exist_ok=True)
     answers = []
-    for make in (doc1_notice, doc2_minutes, doc3_quote, doc4_mixed, doc5_long, doc6_lookalike, doc7_long_plan):
+    for make in (doc1_notice, doc2_minutes, doc3_quote, doc4_mixed, doc5_long, doc6_lookalike, doc7_long_plan,
+                 doc8_newsletter, doc9_receipt, doc10_english, doc11_merged_schedule, doc12_multipage_official):
         name, data, answer, facts, purpose, *more = make()
         extra = more[0] if more else {}
         extra.setdefault("has_errors", "스캔" in name)  # 정답과 다른 글자(OCR 오타 등)가 있어 교정이 필요한 문서인지

@@ -73,3 +73,30 @@ backend/.venv/bin/python eval/compare_llm.py --docs "문서 폴더" --models gem
 - 요약은 모두 60~67% 로 비슷. 지어낸 숫자는 모두 0 (OCR 이 잘못 읽은 숫자를 옮긴 것은 세지 않음)
 - gemma4:e4b 는 오타 없는 문서에서 "2025년 → 2023년" 처럼 사실을 바꾸는 제안을 1건 냄 (사용자가 수락해야 적용되므로 [규칙 2] 는 지켜짐)
 - 문서 5개 기준 결과라 차이가 작은 항목(요약)은 우열로 보기 어려움. temperature 0 이라 다시 돌려도 같은 결과
+
+## OCR 모델 비교 (`compare_ocr.py`)
+
+LLM 비교와 같은 문서·정답(`answers.json`)으로 **OCR 모델 조합**(레이아웃·글자 검출·글자 인식·표 모델)을 비교합니다.
+
+```bash
+backend/.venv/bin/python eval/compare_ocr.py --list                                  # 기본 조합 목록 보기
+backend/.venv/bin/python eval/compare_ocr.py --docs "문서 폴더"                       # 기본 조합 전부
+backend/.venv/bin/python eval/compare_ocr.py --docs "문서 폴더" --only "현재 설정" "검출 v6 medium"
+backend/.venv/bin/python eval/compare_ocr.py --docs "문서 폴더" --configs 내조합.json   # [{"name": "...", "TEXT_DET_MODEL": "..."}]
+```
+
+- 실제 서비스와 같은 파이프라인(`runner.run_document`)·합치기 규칙으로 처리하고, 조합마다 **새 프로세스**에서 돌려 모델 로딩 시간·최대 메모리를 따로 잽니다.
+- 조합 하나에 설정 한 칸만 바꿉니다. 나머지는 `backend/.env` 값 그대로입니다. 처음 쓰는 모델은 자동으로 내려받습니다.
+- 결과는 `--out` 폴더(기본: `문서 폴더/OCR비교결과_날짜시각/`)에 `요약표.md`, `상세.csv`, `조합별/<조합>/<문서>.txt`. 프로젝트 폴더 안에는 쓰지 않습니다.
+- **OCR 모델 비교는 "스캔 문서 CER"로 판단합니다.** 디지털 PDF는 텍스트 레이어를 그대로 읽어 글자 모델을 바꿔도 결과가 같습니다. 06 문서는 텍스트 레이어에 0→O, 1→l 오류를 일부러 넣어 둬서 CER이 높게 나옵니다.
+
+### 결과 (2026-11-29, MacBook Apple Silicon 16GB, CPU, 문서 7개 중 스캔 3개)
+
+| 조합 | 스캔 문서 CER | 처리 합계(s) | 최대 메모리(MB) |
+|---|---|---|---|
+| 현재 설정 | 8.45% | 46.5 | 1,314 |
+| 검출 v6 medium (`PP-OCRv6_medium_det`) | **7.15%** | 56.4 | 1,830 |
+| 검출 server (`PP-OCRv5_server_det`) | 8.00% | 64.6 | 6,907 |
+| 영어인식 v6 medium (`PP-OCRv6_medium_rec`) | 8.13% | 50.5 | 2,129 |
+| 레이아웃 L (`PP-DocLayout-L`) | 12.68% | 48.3 | 1,412 |
+| 표 SLANeXt wired | 8.45% (디지털 PDF 표가 망가져 전체 CER 10.48%) | 62.6 | 1,823 |
