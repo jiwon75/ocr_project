@@ -120,15 +120,16 @@ backend/
   tests/                  단계별·규칙·운영·API/DB 테스트, 가짜 엔진(fakes.py), 샘플 생성(samples.py)
   data/  storage/  logs/  (실행하면 생김, git 제외)
 frontend/
-  .env.example            VITE_API_URL, VITE_MAX_FILE_SIZE_MB 등
+  .env.example            VITE_API_URL, VITE_MAX_FILE_SIZE_MB, VITE_MAX_BATCH_FILES 등
   src/
     config.js             VITE_ 설정 읽기
+    fileCheck.js          업로드 전 파일 검사 (형식·크기) — 단일 업로드와 폴더 일괄 변환이 함께 씀
     main.jsx              BrowserRouter (React Router)
     App.jsx               TOP 메뉴 + 화면 주소(Routes)
     api/client.js         backend 호출
     pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름 (/, /documents/:docId)
     pages/BoardPage.jsx     변환 결과 게시판: 검색·목록·페이지 번호·상세보기 (/board, /board/:docId)
-    components/           UploadPanel, ProgressPanel, ResultView, PageViewer, BlockItem
+    components/           UploadPanel, BatchPanel(폴더 일괄 변환), ProgressPanel, ResultView, PageViewer, BlockItem
 ```
 
 ---
@@ -175,6 +176,8 @@ copy .env.example .env
 | `CORS_ORIGINS` | 5173 포트 | 프론트 주소 (JSON 배열) |
 
 `frontend/.env` 의 `VITE_MAX_FILE_SIZE_MB` 는 backend 의 `MAX_FILE_SIZE_MB` 와 같게 맞춰 주세요.
+`VITE_MAX_BATCH_FILES`(기본 2)는 폴더 선택으로 한 번에 차례대로 변환할 수 있는 최대 파일 수입니다.
+이 항목이 없으면 화면에 설정 오류가 뜨므로, 이미 쓰던 `frontend/.env` 에도 `VITE_MAX_BATCH_FILES=2` 를 추가하세요.
 
 ### PDF·PPT 내보내기
 
@@ -205,13 +208,31 @@ ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
 - 숫자 오인식(`1DD` → `100`)은 규칙으로 찾고, 한글 오타는 LLM 이 찾습니다. LLM 이 엉뚱한 단어로 바꾸거나 숫자 자릿수를 바꾸는 제안은 자동으로 뺍니다.
 - 시험해 본 결과 작은 모델(gemma4:e4b)은 한글 오타를 놓치는 경우가 많습니다. qwen3.6 은 이 PC 에서 70~200초로 너무 느리고 더 낫지도 않았습니다.
 
+### 폴더 선택 일괄 변환
+
+업로드 화면 아래 **📁 폴더에서 골라 변환** 을 누르면 폴더를 고를 수 있습니다. 파일 1개 업로드(끌어다 놓기·클릭)는 그대로 있습니다.
+
+1. **고르기**: 폴더 안 파일(하위 폴더 포함)을 목록으로 보여 줍니다.
+   - 지원 형식(png, jpg, jpeg, pdf, hwp, hwpx)이고 20MB 이하인 파일만 체크할 수 있습니다. 나머지는 **제외된 파일** 에 이유와 함께 접혀 있습니다.
+   - 변환할 수 있는 파일이 2개 이하이면 미리 체크해 둡니다. **2개보다 많으면 아무것도 체크하지 않고 사용자가 직접 2개를 고릅니다.** 2개를 고르면 나머지 체크 칸은 잠기고, 하나를 풀면 다시 고를 수 있습니다.
+   - 언어를 고르고 **n개 차례대로 변환** 을 누릅니다.
+2. **변환**: 목록 순서대로 한 개씩 올립니다. 앞 파일이 완료 또는 실패로 끝난 뒤에 다음 파일을 올립니다.
+   - 파일마다 단계(차례 기다리는 중 → 업로드 중 → 서버 대기 → 구조 분석 → 블록 처리 n/N → 합치기 → 완료/실패)를 보여 줍니다.
+   - 완료: 처리한 블록 수, 추출 실패 블록 수, **텍스트 미리보기**, **결과 화면 ↗**(새 탭). 실패: 실패 단계와 이유.
+   - 한 파일이 실패해도 다음 파일은 계속 변환합니다. 끝나면 완료/실패 개수와 **변환 결과 게시판** 버튼이 나옵니다.
+
+- 서버에는 기존의 파일 1개 업로드 API(`POST /api/documents`)를 차례대로 부릅니다. backend 는 바뀌지 않았습니다.
+- 변환 중에 다른 메뉴로 가거나 창을 닫으면 **아직 올리지 않은 파일은 변환되지 않습니다** (이미 올린 파일은 서버에서 계속 처리되고 게시판에 남습니다). 그래서 변환 중에는 결과 화면을 새 탭으로 열고, 창을 닫으려 하면 브라우저가 한 번 묻습니다.
+- 폴더를 고를 때 Chrome·Edge 가 "파일 N개를 이 사이트에 업로드할까요?" 하고 묻습니다. 실제로는 체크한 파일만 서버로 보냅니다.
+- 최대 개수는 `frontend/.env` 의 `VITE_MAX_BATCH_FILES` 로 바꿉니다.
+
 ### 화면 메뉴와 변환 결과 게시판
 
 맨 위 메뉴로 화면을 바꿉니다 (React Router). 화면마다 주소가 있어서 새로고침·뒤로 가기·즐겨찾기를 해도 같은 화면이 열립니다.
 
 | 메뉴 | 주소 | 화면 |
 |---|---|---|
-| OCR 변환 | `/` | 파일 업로드 |
+| OCR 변환 | `/` | 파일 업로드 (1개, 또는 폴더에서 골라 차례대로) |
 | | `/documents/{doc_id}` | 업로드한 문서의 진행 상태 → 결과 화면 |
 | 변환 결과 게시판 | `/board` | 변환이 끝난 문서 목록 (최신 업로드 순) |
 | | `/board/{doc_id}` | 상세보기: DB(`extracted_texts`)에 저장된 변환 텍스트. 탭으로 나뉜 줄은 표로 보여 줌 |

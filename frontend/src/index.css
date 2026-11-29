@@ -92,6 +92,21 @@ button.link {
   color: var(--primary);
   padding: 6px 4px;
 }
+/* <label>·<Link> 를 버튼처럼 보이게 (폴더 선택, 새 탭 링크) */
+.button-like {
+  display: inline-block;
+  padding: 6px 12px;
+  border: 1px solid #ced4da;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 14px;
+  text-decoration: none;
+}
+.button-like:hover {
+  background: #f1f3f5;
+}
 
 select {
   padding: 6px;
@@ -139,6 +154,171 @@ select {
   justify-content: space-between;
   align-items: center;
   margin-top: 14px;
+}
+
+/* 업로드 화면 아래 "폴더에서 골라 변환" */
+.folder-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.folder-pick small {
+  color: var(--muted);
+}
+
+/* ---------- 폴더 일괄 변환 (BatchPanel) ---------- */
+.batch {
+  max-width: 820px;
+  margin: 40px auto;
+}
+.batch h2 {
+  font-size: 17px;
+  margin-top: 0;
+  word-break: break-all;
+}
+.batch-guide {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+}
+.batch-count {
+  color: var(--primary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.batch-path {
+  word-break: break-all;
+}
+.batch small {
+  color: var(--muted);
+}
+.batch-pick {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.batch-pick li + li {
+  border-top: 1px solid var(--line);
+}
+.batch-pick label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.batch-pick label .batch-path {
+  flex: 1;
+}
+.batch-pick li.locked label {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+.batch-excluded {
+  margin-top: 10px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.batch-excluded ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.batch-buttons {
+  display: flex;
+  gap: 8px;
+}
+.batch-buttons.end {
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+.batch-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.batch-row {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.batch-row + .batch-row {
+  margin-top: 10px;
+}
+.batch-row .bar {
+  margin-top: 8px;
+}
+.batch-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.batch-row-head .batch-path {
+  flex: 1;
+  font-weight: 600;
+}
+.batch-no {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #f1f3f5;
+  text-align: center;
+  line-height: 22px;
+  font-size: 12px;
+}
+.batch-state {
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: #f1f3f5;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.batch-state.uploading,
+.batch-state.queued,
+.batch-state.analyzing,
+.batch-state.processing,
+.batch-state.merging {
+  background: var(--primary);
+  color: #fff;
+}
+.batch-state.done {
+  background: #d3f9d8;
+  color: #2b8a3e;
+}
+.batch-state.failed {
+  background: var(--danger);
+  color: #fff;
+}
+.batch-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 14px;
+}
+.batch-result > span {
+  flex: 1;
+}
+.batch-preview {
+  flex-basis: 100%;
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  background: #f8f9fa;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: pre-wrap;
 }
 
 /* ---------- 진행 상태 ---------- */

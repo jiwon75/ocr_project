@@ -7,6 +7,10 @@
  * - /documents/:docId  : 그 문서의 진행 상태 → 끝나면 결과 화면
  * 업로드가 접수되면 /documents/:docId 로 이동한다. 그래서 게시판에 다녀오거나 새로고침해도 같은 문서가 다시 열린다.
  *
+ * [폴더 선택 일괄 변환]
+ * 업로드 화면에서 폴더를 고르면 folderFiles 에 그 폴더의 파일 목록이 들어가고, UploadPanel 대신 BatchPanel 이 보인다.
+ * BatchPanel 이 고르기 → 차례대로 업로드·상태 확인을 직접 한다. 주소는 / 그대로다.
+ *
  * [왜 이렇게 나눴는지]
  * "지금 어느 화면인지, 어떤 문서인지" 같은 상태는 이 파일 한 곳에서만 들고 있고,
  * 아래 컴포넌트(UploadPanel/ProgressPanel/ResultView)는 받은 값을 그리기만 한다.
@@ -16,6 +20,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { api } from '../api/client'
 import { STATUS_POLL_MS } from '../config'
+import BatchPanel from '../components/BatchPanel'
 import ProgressPanel from '../components/ProgressPanel'
 import ResultView from '../components/ResultView'
 import UploadPanel from '../components/UploadPanel'
@@ -26,6 +31,7 @@ export default function DocumentPage({ serverReady, docId = null }) {
   const [data, setData] = useState(null) // 블록 목록 (결과 화면용)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
+  const [folderFiles, setFolderFiles] = useState(null) // 폴더 선택으로 고른 파일 목록 (null 이면 단일 업로드 화면)
 
   // 다른 파일 올리기: 업로드 화면(/)으로. 주소가 바뀌면 App 이 새 화면을 그려서 상태도 처음부터 시작한다
   const reset = () => navigate('/')
@@ -89,7 +95,8 @@ export default function DocumentPage({ serverReady, docId = null }) {
 
   return (
     <>
-      {!docId && <UploadPanel onUpload={upload} busy={uploading} serverReady={serverReady} />}
+      {!docId && !folderFiles && <UploadPanel onUpload={upload} onFolder={setFolderFiles} busy={uploading} serverReady={serverReady} />}
+      {!docId && folderFiles && <BatchPanel files={folderFiles} onClose={() => setFolderFiles(null)} serverReady={serverReady} />}
       {docId && status && status.status !== 'done' && <ProgressPanel status={status} onReset={reset} />}
       {docId && status?.status === 'done' && data && (
         <ResultView docId={docId} data={data} fileName={status.file_name} onRetry={retry} onEdit={edit} onReset={reset} onReload={() => loadBlocks(docId)} />

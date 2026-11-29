@@ -13,6 +13,7 @@ export const API_URL = env.VITE_API_URL
 export const MAX_FILE_SIZE_MB = Number(env.VITE_MAX_FILE_SIZE_MB)
 export const STATUS_POLL_MS = Number(env.VITE_STATUS_POLL_MS)
 export const HEALTH_POLL_MS = Number(env.VITE_HEALTH_POLL_MS)
+export const MAX_BATCH_FILES = Number(env.VITE_MAX_BATCH_FILES)
 
 // 설정이 빠졌는지 검사한다. 기본값을 몰래 넣지 않는 이유: .env 를 안 만든 실수를 바로 알아차리게 하기 위해서
 export const CONFIG_ERRORS = [
@@ -20,6 +21,7 @@ export const CONFIG_ERRORS = [
   !(MAX_FILE_SIZE_MB > 0) && 'VITE_MAX_FILE_SIZE_MB',
   !(STATUS_POLL_MS > 0) && 'VITE_STATUS_POLL_MS',
   !(HEALTH_POLL_MS > 0) && 'VITE_HEALTH_POLL_MS',
+  !(MAX_BATCH_FILES > 0) && 'VITE_MAX_BATCH_FILES',
 ].filter(Boolean)
 
 // 지원 형식. backend 가 처리할 줄 아는 형식이라 설정이 아니라 코드에 둔다
