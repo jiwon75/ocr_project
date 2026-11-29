@@ -232,6 +232,25 @@ select {
   margin: 6px 0;
   padding-left: 18px;
 }
+.batch-mode {
+  margin: 14px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 14px;
+}
+.batch-mode legend {
+  padding: 0 4px;
+  color: var(--muted);
+}
+.batch-mode label {
+  display: block;
+  padding: 4px 0;
+  cursor: pointer;
+}
+.batch-mode .hint {
+  margin: 6px 0 2px;
+}
 .batch-buttons {
   display: flex;
   gap: 8px;

@@ -1,20 +1,24 @@
 /**
  * [이 파일이 하는 일]
- * 폴더에서 고른 파일들을 "한 개씩 차례대로" 변환하는 화면. 두 단계로 나뉜다.
+ * 폴더에서 고른 파일들을 변환하는 화면. 실행 방식은 두 가지 중에서 고른다 (MODES).
+ *   - 순서대로(동기): 앞 파일이 끝난 뒤에 다음 파일을 올린다.
+ *   - 동시에(비동기): 고른 파일을 한꺼번에 올리고, 서버 워커들이 함께 처리한다.
+ *     서버가 실제로 동시에 처리하는 수는 backend/.env 의 WORKER_COUNT 다. 워커보다 파일이 많으면 남는 파일은 대기한다.
+ * 화면은 두 단계로 나뉜다.
  *
  *   1) 고르기:  폴더 안 파일 목록을 보여 준다. 지원 형식·크기를 통과한 파일만 체크할 수 있고,
  *              최대 VITE_MAX_BATCH_FILES 개까지 고른다.
  *              - 통과한 파일이 최대 개수 이하이면 전부 미리 체크해 둔다.
  *              - 더 많으면 아무것도 체크하지 않고 사용자가 직접 고른다. 다 고르면 나머지 체크 칸은 잠긴다.
  *              - 형식이 다르거나 너무 큰 파일은 "제외된 파일" 에 이유와 함께 접어 둔다.
- *   2) 변환:    1번 파일 업로드 → 끝날 때까지(완료/실패) 상태 확인 → 2번 파일 업로드 → ...
+ *   2) 변환:    순서대로: 1번 파일 업로드 → 끝날 때까지(완료/실패) 상태 확인 → 2번 파일 업로드 → ...
+ *              동시에:   모든 파일 업로드 → 파일마다 끝날 때까지 상태 확인
  *              파일마다 진행 단계·블록 처리 n/N·결과(블록 수, 텍스트 미리보기, 결과 화면 링크)를 보여 준다.
  *              한 파일이 실패해도 다음 파일은 계속 변환한다.
  *
- * [왜 서버에 한꺼번에 올리지 않는지]
- * 서버는 파일 1개짜리 업로드 API 만 있다. 브라우저가 차례대로 올리면 서버를 바꾸지 않아도 되고,
- * 앞 파일이 끝난 뒤에 다음 파일을 올리므로 워커 하나가 한 파일에 집중한다.
- * 그 대신 변환 중에 이 화면을 벗어나면 아직 안 올린 파일은 올라가지 않는다 (이미 올린 파일은 서버에서 계속 처리됨).
+ * [업로드 방식]
+ * 서버는 파일 1개짜리 업로드 API 만 있다. 두 방식 모두 브라우저가 그 API 를 파일마다 부른다.
+ * 순서대로 방식은 변환 중에 이 화면을 벗어나면 아직 안 올린 파일은 올라가지 않는다 (이미 올린 파일은 서버에서 계속 처리됨).
  * 그래서 변환 중에는 결과 화면 링크를 새 탭으로 열고, 창을 닫으려 하면 브라우저가 한 번 묻게 한다.
  *
  * [목록을 주소에 남기는 이유]
@@ -41,6 +45,12 @@ const STATE_LABELS = {
 }
 const FINISHED = ['done', 'failed']
 
+// 실행 방식
+const MODES = [
+  { value: 'sequential', label: '순서대로 (동기)', help: '앞 파일이 끝나면 다음 파일을 올립니다. 컴퓨터 부담이 적습니다.' },
+  { value: 'parallel', label: '동시에 (비동기)', help: '고른 파일을 한꺼번에 올려 함께 처리합니다. OCR 이 CPU·메모리를 많이 써서 크게 빨라지지 않을 수 있습니다.' },
+]
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 export default function BatchPanel({ files = null, docIds = null, onIds, onClose, serverReady }) {
@@ -64,7 +74,10 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
   // 통과한 파일이 최대 개수 이하면 전부 체크, 더 많으면 사용자가 고른다
   const [selected, setSelected] = useState(() => (usable.length <= MAX_BATCH_FILES ? usable.map((e) => e.path) : []))
   const [language, setLanguage] = useState('auto')
+  const [mode, setMode] = useState('sequential')
+  const [workerTotal, setWorkerTotal] = useState(null) // 서버 워커 수 (동시에 처리할 수 있는 파일 수)
   // null 이면 고르기 단계, 배열이면 변환 단계. 주소의 docIds 로 열면 바로 변환(결과) 단계
+  const [runMode, setRunMode] = useState(null) // 실제로 실행한 방식 (변환 단계 제목에 씀)
   const [rows, setRows] = useState(() =>
     docIds ? docIds.map((id) => ({ path: id, label: '', size: null, state: 'queued', docId: id, status: null, error: '' })) : null,
   )
@@ -96,6 +109,12 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
   const patch = (i, values) => {
     if (alive.current) setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...values } : r)))
   }
+
+  // 고르기 단계에서 서버 워커 수를 한 번 물어본다. "동시에" 를 골라도 워커가 1개면 실제로는 차례대로 처리되기 때문
+  useEffect(() => {
+    if (!files) return
+    api.health().then((h) => alive.current && setWorkerTotal(h.data?.workers?.total ?? null))
+  }, [files])
 
   /** 서버 상태 → 화면 값 */
   const fromStatus = (s) => ({ state: s.status, status: s, label: s.file_name, error: s.status === 'failed' ? s.error?.message ?? '' : '' })
@@ -136,35 +155,45 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
   const start = async () => {
     // 목록에 보이는 순서대로 변환한다 (체크한 순서가 아니라)
     const picked = usable.filter((e) => selected.includes(e.path))
+    setRunMode(mode)
     setRows(picked.map((e) => ({ path: e.path, label: e.label, size: e.file.size, state: 'waiting', docId: null, status: null, error: '' })))
 
-    const uploaded = [] // 올린 파일의 doc_id. 주소(?batch=)에 남긴다
-    for (let i = 0; i < picked.length; i++) {
+    const ids = picked.map(() => null) // 올린 파일의 doc_id (목록 순서). 주소(?batch=)에 남긴다
+
+    /** i번 파일: 업로드 → 완료/실패할 때까지 상태 확인 */
+    const runOne = async (i) => {
       if (!alive.current) return
       patch(i, { state: 'uploading' })
       let docId
       try {
         docId = (await api.upload(picked[i].file, language)).doc_id
         patch(i, { docId, state: 'queued' })
-        uploaded.push(docId)
-        onIds?.([...uploaded])
+        ids[i] = docId
+        onIds?.(ids.filter(Boolean))
       } catch (err) {
         patch(i, { state: 'failed', error: `업로드 실패: ${err.message}` })
-        continue // 다음 파일로
+        return
       }
-      // 이 파일이 완료/실패할 때까지 기다린 뒤 다음 파일을 올린다
       for (;;) {
         await sleep(STATUS_POLL_MS)
         if (!alive.current) return
         try {
           const s = await api.status(docId)
           patch(i, { ...fromStatus(s), label: picked[i].label })
-          if (FINISHED.includes(s.status)) break
+          if (FINISHED.includes(s.status)) return
         } catch (err) {
           patch(i, { state: 'failed', error: `상태 확인 실패: ${err.message}` })
-          break
+          return
         }
       }
+    }
+
+    if (mode === 'parallel') {
+      // 동시에: 모든 파일을 한꺼번에 시작한다. 한 파일이 실패해도 다른 파일은 그대로 진행된다
+      await Promise.all(picked.map((_, i) => runOne(i)))
+    } else {
+      // 순서대로: 앞 파일이 끝난 뒤에 다음 파일을 올린다. 실패해도 다음 파일로 넘어간다
+      for (let i = 0; i < picked.length; i++) await runOne(i)
     }
   }
 
@@ -175,7 +204,7 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
         <h2>📁 {folderName}</h2>
         <p className="batch-guide">
           <span>
-            변환할 파일을 <strong>최대 {MAX_BATCH_FILES}개</strong> 고르세요. 고른 파일은 목록 순서대로 한 개씩 변환합니다.
+            변환할 파일을 <strong>최대 {MAX_BATCH_FILES}개</strong> 고르고, 아래에서 실행 방식을 고르세요.
           </span>
           <span className="batch-count">
             {selected.length}/{MAX_BATCH_FILES}개 선택
@@ -215,6 +244,22 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
           </details>
         )}
 
+        <fieldset className="batch-mode">
+          <legend>실행 방식</legend>
+          {MODES.map((m) => (
+            <label key={m.value}>
+              <input type="radio" name="batch-mode" value={m.value} checked={mode === m.value} onChange={() => setMode(m.value)} />
+              <strong>{m.label}</strong> <small>{m.help}</small>
+            </label>
+          ))}
+          {mode === 'parallel' && workerTotal !== null && workerTotal < Math.max(2, selected.length) && (
+            <p className="hint">
+              지금 서버 워커가 {workerTotal}개라 동시에 {workerTotal}개만 처리하고 나머지는 대기합니다. 함께 처리하려면 backend/.env 의
+              WORKER_COUNT 를 {Math.max(2, selected.length)} 이상으로 바꾸고 서버를 다시 시작하세요.
+            </p>
+          )}
+        </fieldset>
+
         <div className="controls">
           <label>
             언어&nbsp;
@@ -229,7 +274,7 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
           <span className="batch-buttons">
             <button onClick={onClose}>취소</button>
             <button className="primary" onClick={start} disabled={selected.length === 0}>
-              {selected.length}개 차례대로 변환
+              {selected.length}개 {mode === 'parallel' ? '동시에' : '차례대로'} 변환
             </button>
           </span>
         </div>
@@ -244,9 +289,12 @@ export default function BatchPanel({ files = null, docIds = null, onIds, onClose
   const batchIds = rows.filter((r) => r.docId).map((r) => r.docId) // 결과 화면에서 이 목록으로 돌아오고, 파일끼리 넘겨 볼 때 쓴다
   return (
     <section className="card batch">
-      <h2>{folderName ? `📁 ${folderName} — 차례대로 변환` : '📁 일괄 변환 결과'}</h2>
+      <h2>{folderName ? `📁 ${folderName} — ${runMode === 'parallel' ? '동시에' : '차례대로'} 변환` : '📁 일괄 변환 결과'}</h2>
       {sending ? (
-        <p className="hint">변환이 끝날 때까지 이 화면에 있어 주세요. 다른 메뉴로 가면 아직 안 올린 파일은 변환되지 않습니다. 결과 화면은 새 탭으로 열립니다.</p>
+        <p className="hint">
+          변환이 끝날 때까지 이 화면에 있어 주세요.
+          {runMode === 'sequential' && ' 다른 메뉴로 가면 아직 안 올린 파일은 변환되지 않습니다.'} 결과 화면은 새 탭으로 열립니다.
+        </p>
       ) : running ? (
         <p className="batch-guide">
           <span>처리 중인 파일이 있습니다. 끝나면 자동으로 바뀝니다.</span>
