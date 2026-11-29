@@ -71,6 +71,8 @@ export const api = {
   startAssist: (docId, kind) => request(`/documents/${docId}/assist/${kind}`, { method: 'POST' }),
   applyCorrections: (docId, sids) =>
     request(`/documents/${docId}/assist/corrections/apply`, { method: 'POST', body: JSON.stringify({ sids }) }),
+  applyOcr: (docId, blockIds) =>
+    request(`/documents/${docId}/assist/ocr/apply`, { method: 'POST', body: JSON.stringify({ block_ids: blockIds }) }),
 
   pageImageUrl: (docId, page) => `${API_URL}/documents/${docId}/pages/${page}/image`,
 }

@@ -204,8 +204,10 @@ copy .env.example .env
 
 ### AI 도우미 (Ollama, 선택)
 
-결과 화면 오른쪽 위 **AI 도우미** 상자에서 문서 **요약**과 **오타 교정 제안**을 쓸 수 있습니다.
+결과 화면 오른쪽 위 **AI 도우미** 상자에서 문서 **요약**, **오타 교정 제안**, **AI OCR 재인식**을 쓸 수 있습니다.
 내 PC 의 [Ollama](https://ollama.com) 를 쓰며, 꺼져 있거나 모델이 없으면 이유만 보여 주고 OCR 은 그대로 동작합니다.
+
+**AI한테 OCR 맡기기**는 저장된 블록 이미지들을 Ollama 비전 모델에 보내 기존 OCR 결과와 나란히 보여 줍니다. 결과는 자동으로 덮어쓰지 않으며, 사용자가 고른 블록만 수정 필드에 적용합니다. 원본 OCR 결과는 그대로 남습니다. 표는 기존 행·열 수와 AI 결과가 맞을 때 셀에 적용해 표 구조를 보존합니다. 문서의 블록 이미지마다 모델을 한 번 호출하므로 블록이 많으면 오래 걸릴 수 있습니다. 이미지 crop 이 없는 HWP 직접 파싱 블록은 대상에서 제외됩니다.
 
 ```powershell
 ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
@@ -278,6 +280,8 @@ npm run dev
 | GET | `/api/documents/{doc_id}/assist` | 요약·교정 제안 결과와 진행 상태 |
 | POST | `/api/documents/{doc_id}/assist/summary` · `/assist/corrections` | 요약 / 교정 제안 시작 (202, 백그라운드) |
 | POST | `/api/documents/{doc_id}/assist/corrections/apply` | `{"sids": [1, 3]}` 고른 제안 적용 |
+| POST | `/api/documents/{doc_id}/assist/ocr` | 블록 이미지별 AI OCR 재인식 후보 만들기 (202, 백그라운드) |
+| POST | `/api/documents/{doc_id}/assist/ocr/apply` | `{"block_ids": ["p1-b001"]}` 고른 AI OCR 결과 적용 |
 
 실패 예시: `{"status": "failed", "error": {"stage": "layout", "reason": "timeout (30s)", "message": "처리 시간이 제한(30초)을 넘어 중단되었습니다. ..."}}`
 

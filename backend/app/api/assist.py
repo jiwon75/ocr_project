@@ -3,15 +3,16 @@
 LLM 도우미(Ollama) API. 선택 기능이라 Ollama 가 꺼져 있으면 409 와 안내 문장을 돌려줄 뿐, 다른 API 에는 영향이 없다.
 
   GET  /api/assist/status                                Ollama 연결·모델 설치 여부
-  GET  /api/documents/{doc_id}/assist                    요약·교정 제안 결과와 진행 상태
-  POST /api/documents/{doc_id}/assist/{kind}             요약(summary) / 교정 제안(corrections) 시작 → 202
+  GET  /api/documents/{doc_id}/assist                    요약·교정·AI OCR 결과와 진행 상태
+  POST /api/documents/{doc_id}/assist/{kind}             요약 / 교정 제안 / AI OCR 시작 → 202
   POST /api/documents/{doc_id}/assist/corrections/apply  고른 교정 제안 적용 {"sids": [1, 3]}
+  POST /api/documents/{doc_id}/assist/ocr/apply          고른 AI OCR 결과 적용 {"block_ids": ["p1-b001"]}
 """
 from fastapi import APIRouter, HTTPException, Request
 
 from app.api.documents import _ensure_editable, _file_row, _job, _storage
 from app.assist import jobs, ollama
-from app.models.schemas import ApplyCorrectionsRequest
+from app.models.schemas import ApplyCorrectionsRequest, ApplyOcrRequest
 from app.pipeline import runner
 
 router = APIRouter()
@@ -38,11 +39,24 @@ def apply_corrections(request: Request, doc_id: str, body: ApplyCorrectionsReque
     return {**out, "corrections": jobs.read_job(storage, "corrections")}
 
 
+@router.post("/documents/{doc_id}/assist/ocr/apply")
+def apply_ocr(request: Request, doc_id: str, body: ApplyOcrRequest):
+    storage = _storage(request, doc_id)
+    _ensure_editable(request, storage, doc_id)
+    if jobs.is_running(doc_id, "ocr"):
+        raise HTTPException(409, "AI OCR 재인식이 아직 진행 중입니다.")
+    row = _file_row(request, doc_id)
+    out = jobs.apply_ocr(storage, body.block_ids)
+    if out["applied"]:
+        runner.remerge(request.app.state.settings, storage, _job(row))
+    return out
+
+
 @router.post("/documents/{doc_id}/assist/{kind}", status_code=202)
 def start_assist(request: Request, doc_id: str, kind: str):
     settings = request.app.state.settings
     if kind not in jobs.KINDS:
-        raise HTTPException(404, "summary 또는 corrections 만 가능합니다.")
+        raise HTTPException(404, "summary, corrections 또는 ocr 만 가능합니다.")
     storage = _storage(request, doc_id)
     _ensure_editable(request, storage, doc_id)
     info = ollama.status(settings)

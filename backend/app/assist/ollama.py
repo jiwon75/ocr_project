@@ -6,9 +6,10 @@ Ollama(내 PC 에서 LLM 을 돌려 주는 프로그램)의 HTTP API 를 부른�
 
 [왜 이렇게 나눴는지]
 - Ollama 는 "있으면 쓰는" 선택 기능이다. 연결 실패·시간 초과는 모두 LLMError 하나로 바꿔서,
-  부르는 쪽은 그 오류 문장을 화면에 보여 주기만 하면 된다. OCR 처리는 이 파일을 전혀 쓰지 않는다.
+  부르는 쪽은 그 오류 문장을 화면에 보여 주기만 하면 된다. 기본 OCR 파이프라인과 분리되어 있다.
 - 추가 라이브러리 없이 파이썬 기본 urllib 만 쓴다 (설치할 것이 늘지 않게).
 """
+import base64
 import json
 import threading
 import urllib.error
@@ -73,6 +74,32 @@ def chat(settings, system: str, user: str, json_mode: bool = False) -> str:
     }
     if json_mode:
         body["format"] = "json"
+    url = settings.OLLAMA_URL.rstrip("/") + "/api/chat"
+    with _lock:
+        try:
+            res = _request(url, body, settings.OLLAMA_TIMEOUT_SEC)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:200]
+            raise LLMError(f"Ollama 가 오류를 돌려주었습니다 ({e.code}): {detail}") from e
+        except TimeoutError as e:
+            raise LLMError(f"Ollama 응답이 {settings.OLLAMA_TIMEOUT_SEC}초 안에 오지 않았습니다.") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise LLMError(f"Ollama 에 연결할 수 없습니다 ({settings.OLLAMA_URL}).") from e
+    return (res.get("message") or {}).get("content") or ""
+
+
+def chat_image(settings, system: str, user: str, image: bytes) -> str:
+    """이미지 한 장과 지시문을 Ollama 비전 모델에 보내 답변을 받는다."""
+    body = {
+        "model": settings.OLLAMA_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user, "images": [base64.b64encode(image).decode("ascii")]},
+        ],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0},
+    }
     url = settings.OLLAMA_URL.rstrip("/") + "/api/chat"
     with _lock:
         try:
