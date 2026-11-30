@@ -180,6 +180,7 @@ copy .env.example .env
 | `TABLE_CELL_CONFIDENCE_THRESHOLD` | 0.7 | 표 칸만 따로 쓰는 신뢰도 기준. 이보다 낮으면 칸 글자 뒤에 (?) |
 | `OCR_CONFIDENCE_AGG` | min | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`). 저사양 PC 실험으로 min (원래 mean) |
 | `IMAGE_SPLIT_MIN_GAP_PX` | 8 | 나란히 놓인 그림 여러 개(예: 마름모 택 3개)가 그림 블록 하나로 잡히면 그림마다 블록으로 나눠 그림 속 글자를 따로 읽는다. 디지털 PDF 는 PDF 안의 그림 파일 위치로, 그 밖에는 이 폭 이상의 세로 빈 띠로 나눈다. 0 이면 나누지 않음 |
+| `LAYOUT_SPLIT_CHARTS` | true | 그래프 여러 개를 모아 그린 그림(설문 인포그래픽 등)을 그래프마다 블록으로 나눈다. 막대그래프는 `구분 | 범례…` 표, 원그래프는 `항목 | 비율` 표로 만들고 제목·범례 글자는 글 블록으로 둔다. 그래프가 2개 미만이면 나누지 않음 |
 | `IMAGE_OCR_MIN_CHARS` / `IMAGE_OCR_MIN_CONFIDENCE` | 2 / 0.8 | 그림 속 글자 잡음 거르기. 글자가 2개보다 적은 조각("-", "S", "8")이나 신뢰도 0.8 미만 조각은 빼고, 결과 JSON `ocr_dropped_lines` 에 남긴다. 차트는 한 글자 값이 있어 길이 기준 예외. 0 이면 끔 |
 | `WORKER_COUNT` | 2 | 동시에 처리할 파일 수. 폴더 일괄 변환 "동시에" 가 실제로 함께 처리되려면 2 이상 |
 | `DB_PATH` / `STORAGE_DIR` / `LOG_DIR` | ./data/app.db 등 | backend 폴더 기준 |
