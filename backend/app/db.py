@@ -189,3 +189,61 @@ def get_extracted_texts(db_path: Path, file_id: int) -> list[dict]:
     with connect(db_path) as conn:
         rows = conn.execute("SELECT * FROM extracted_texts WHERE file_id = ? ORDER BY id", (file_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def _like_escape(text: str) -> str:
+    """LIKE 의 특수 글자(% _ \\)를 글자 그대로 찾도록 \\ 를 붙인다. 파일명에 '100%' 나 'a_b' 가 들어 있어도 그대로 찾기 위해서다."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def search_converted(
+    db_path: Path,
+    file_name: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[int, list[dict]]:
+    """
+    변환 결과 게시판 목록. 변환이 끝나 extracted_texts 에 결과가 있는 파일만 최신 업로드 순으로 돌려준다.
+    - file_name: 부분 일치 LIKE 검색 ('%보고서%'). 영문 대소문자는 구분하지 않는다 (SQLite LIKE 기본 동작)
+    - date_from / date_to: 업로드 날짜 기간 'YYYY-MM-DD' (양 끝 날짜 포함)
+      created_at 이 '2026-11-27T16:40:01' 형식의 문자열이라, 날짜 부분 substr(…, 1, 10) 을 문자열로 비교하면 된다
+    돌려주는 값: (조건에 맞는 전체 개수, 이번 페이지 행 목록)
+    """
+    where, params = [], []
+    if file_name:
+        where.append("u.file_name LIKE ? ESCAPE '\\'")
+        params.append(f"%{_like_escape(file_name)}%")
+    if date_from:
+        where.append("substr(u.created_at, 1, 10) >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("substr(u.created_at, 1, 10) <= ?")
+        params.append(date_to)
+    # where 에는 위에서 정한 고정 문장만 들어가고, 사용자 값은 모두 ? 로 넘긴다 (SQL 인젝션 방지)
+    cond = ("WHERE " + " AND ".join(where)) if where else ""
+    base = f"FROM extracted_texts e JOIN uploaded_files u ON u.id = e.file_id {cond}"
+    with connect(db_path) as conn:
+        total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT u.id AS file_id, u.doc_id, u.file_name, u.file_type, u.created_at AS uploaded_at,
+                       e.created_at AS converted_at, length(e.extracted_text) AS text_length,
+                       substr(e.extracted_text, 1, 120) AS preview
+                {base} ORDER BY u.created_at DESC, u.id DESC LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        ).fetchall()
+        return total, [dict(r) for r in rows]
+
+
+def get_converted(db_path: Path, doc_id: str) -> dict | None:
+    """게시판 상세보기: doc_id 의 파일 정보 + DB 에 저장된 변환 텍스트. 변환 결과가 없으면 None."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT u.id AS file_id, u.doc_id, u.file_name, u.file_type, u.created_at AS uploaded_at,
+                      e.created_at AS converted_at, e.extracted_text
+               FROM extracted_texts e JOIN uploaded_files u ON u.id = e.file_id
+               WHERE u.doc_id = ? ORDER BY e.id LIMIT 1""",
+            (doc_id,),
+        ).fetchone()
+        return dict(row) if row else None

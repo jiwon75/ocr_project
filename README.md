@@ -2,6 +2,7 @@
 
 이미지(png/jpg), PDF, HWP/HWPX 문서를 올리면 **문서 구조(제목·본문·표·이미지)를 먼저 분석**하고,
 블록 단위로 텍스트를 뽑아 **읽기 순서대로 합친 결과(.txt / .md)** 를 보여 주는 웹 서비스입니다.
+파일 1개씩 올리거나, **폴더를 골라 그 안의 파일 최대 2개를 순서대로(동기) 또는 동시에(비동기) 변환** 할 수 있습니다 ([폴더 선택 일괄 변환](#폴더-선택-일괄-변환)).
 
 - **frontend**: React + Vite (JavaScript) — `http://localhost:5173`
 - **backend**: FastAPI (Python 3.12.10) — `http://localhost:8000`, API 문서 `http://localhost:8000/docs`
@@ -126,12 +127,16 @@ backend/
   tests/                  단계별·규칙·운영·API/DB 테스트, 가짜 엔진(fakes.py), 샘플 생성(samples.py)
   data/  storage/  logs/  (실행하면 생김, git 제외)
 frontend/
-  .env.example            VITE_API_URL, VITE_MAX_FILE_SIZE_MB 등
+  .env.example            VITE_API_URL, VITE_MAX_FILE_SIZE_MB, VITE_MAX_BATCH_FILES 등
   src/
     config.js             VITE_ 설정 읽기
+    fileCheck.js          업로드 전 파일 검사 (형식·크기) — 단일 업로드와 폴더 일괄 변환이 함께 씀
+    main.jsx              BrowserRouter (React Router)
+    App.jsx               TOP 메뉴 + 화면 주소(Routes)
     api/client.js         backend 호출
-    pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름
-    components/           UploadPanel, ProgressPanel, ResultView, PageViewer, BlockItem
+    pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름 (/, /documents/:docId)
+    pages/BoardPage.jsx     변환 결과 게시판: 검색·목록·페이지 번호·상세보기 (/board, /board/:docId)
+    components/           UploadPanel, BatchPanel(폴더 일괄 변환), ProgressPanel, ResultView, PageViewer, BlockItem
 ```
 
 ---
@@ -142,7 +147,7 @@ frontend/
 - **Python 3.12.10** (64bit), **Node.js 20 이상**
 - 인터넷 연결 (첫 실행 때 OCR 모델 약 300MB 를 `C:\Users\<사용자>\.paddlex\official_models` 에 내려받음)
 - 시스템 프로그램 추가 설치 **없음** (LibreOffice·Tesseract 불필요)
-- 메모리: 워커 1개당 약 1.5GB
+- 메모리: 워커 1개당 약 1.5GB (기본 `WORKER_COUNT=2` → 약 3GB)
 
 ### backend
 ```powershell
@@ -160,6 +165,8 @@ npm install
 copy .env.example .env
 ```
 
+> 게시판 메뉴를 추가하면서 `react-router` 패키지가 늘었습니다. 이전에 설치했던 PC 에서도 `git pull` 뒤 `npm install` 을 한 번 다시 실행하세요.
+
 > `.env` 는 PC 마다 다를 수 있고 git 에 올라가지 않습니다. 새 항목을 추가하면 `.env.example` 에도 같이 추가해 주세요 (테스트가 검사합니다).
 
 ### 주요 설정 (`backend/.env`)
@@ -171,11 +178,13 @@ copy .env.example .env
 | `PROCESS_TIMEOUT_SEC` | 120 | 파일 하나(1~3단계) 시간 제한. 스캔본 20쪽 × 약 5초 = 약 100초 |
 | `OCR_CONFIDENCE_THRESHOLD` | 0.8 | 이보다 낮으면 "추출 실패" |
 | `OCR_CONFIDENCE_AGG` | mean | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`) |
-| `WORKER_COUNT` | 1 | 동시에 처리할 파일 수 |
+| `WORKER_COUNT` | 2 | 동시에 처리할 파일 수. 폴더 일괄 변환 "동시에" 가 실제로 함께 처리되려면 2 이상 |
 | `DB_PATH` / `STORAGE_DIR` / `LOG_DIR` | ./data/app.db 등 | backend 폴더 기준 |
 | `CORS_ORIGINS` | 5173 포트 | 프론트 주소 (JSON 배열) |
 
 `frontend/.env` 의 `VITE_MAX_FILE_SIZE_MB` 는 backend 의 `MAX_FILE_SIZE_MB` 와 같게 맞춰 주세요.
+`VITE_MAX_BATCH_FILES`(기본 2)는 폴더 선택으로 한 번에 변환할 수 있는 최대 파일 수입니다 (순서대로·동시에 모두).
+이 항목이 없으면 화면에 설정 오류가 뜨므로, 이미 쓰던 `frontend/.env` 에도 `VITE_MAX_BATCH_FILES=2` 를 추가하세요.
 
 ### PDF·PPT 내보내기
 
@@ -226,6 +235,53 @@ ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
 - 숫자 오인식(`1DD` → `100`)은 규칙으로 찾고, 한글 오타는 LLM 이 찾습니다. LLM 이 엉뚱한 단어로 바꾸거나 숫자 자릿수를 바꾸는 제안은 자동으로 뺍니다.
 - 시험해 본 결과 작은 모델(gemma4:e4b)은 한글 오타를 놓치는 경우가 많습니다. qwen3.6 은 이 PC 에서 70~200초로 너무 느리고 더 낫지도 않았습니다.
 
+### 폴더 선택 일괄 변환
+
+업로드 화면 아래 **📁 폴더에서 골라 변환** 을 누르면 폴더를 고를 수 있습니다. 파일 1개 업로드(끌어다 놓기·클릭)는 그대로 있습니다.
+
+1. **고르기**: 폴더 안 파일(하위 폴더 포함)을 목록으로 보여 줍니다.
+   - 지원 형식(png, jpg, jpeg, pdf, hwp, hwpx)이고 20MB 이하인 파일만 체크할 수 있습니다. 나머지는 **제외된 파일** 에 이유와 함께 접혀 있습니다.
+   - 변환할 수 있는 파일이 2개 이하이면 미리 체크해 둡니다. **2개보다 많으면 아무것도 체크하지 않고 사용자가 직접 2개를 고릅니다.** 2개를 고르면 나머지 체크 칸은 잠기고, 하나를 풀면 다시 고를 수 있습니다.
+   - **실행 방식** 을 고릅니다 (아래 표). 언어를 고르고 **n개 차례대로 변환** / **n개 동시에 변환** 을 누릅니다.
+2. **변환**: 고른 방식대로 올립니다.
+   - 파일마다 단계(차례 기다리는 중 → 업로드 중 → 서버 대기 → 구조 분석 → 블록 처리 n/N → 합치기 → 완료/실패)와 진행 막대를 따로 보여 줍니다. "차례 기다리는 중" 은 순서대로 방식에서만 나옵니다.
+   - 완료: 처리한 블록 수, 추출 실패 블록 수, **텍스트 미리보기**, **결과 화면** 버튼. 실패: 실패 단계와 이유, **자세히 보기**.
+   - 아직 올리는 중일 때는 결과 화면이 새 탭(↗)으로 열리고, 다 끝난 뒤에는 같은 탭에서 열립니다.
+   - 한 파일이 실패해도 나머지 파일은 계속 변환합니다. 끝나면 완료/실패 개수와 **변환 결과 게시판** 버튼이 나옵니다.
+3. **결과 보기**: 올린 파일의 doc_id 는 주소에 `/?batch=id1,id2` 로 남습니다. 다 끝난 뒤 **결과 화면** 을 누르면 같은 탭에서 `/documents/{doc_id}?batch=id1,id2` 가 열리고,
+   위쪽 파란 막대에서 **← 일괄 변환 목록** 으로 돌아가거나 **‹ 이전 파일 / 다음 파일 ›** 로 다른 파일 결과로 넘어갈 수 있습니다. 브라우저 뒤로 가기로 돌아와도 목록이 다시 그려집니다 (서버에 상태만 다시 물어봄).
+
+| 실행 방식 | 동작 | 언제 |
+|---|---|---|
+| 순서대로 (동기) | 목록 순서대로 한 개씩. 앞 파일이 완료/실패로 끝난 뒤에 다음 파일을 올림 | 기본값. 컴퓨터 부담이 적음 |
+| 동시에 (비동기) | 고른 파일을 한꺼번에 올리고, 서버 워커 여러 개가 함께 처리 | 워커가 2개 이상일 때 |
+
+- **동시에** 는 서버의 `WORKER_COUNT`(backend/.env) 만큼만 실제로 함께 처리합니다. 워커가 파일 수보다 적으면 나머지는 대기(queued)했다가 자리가 나면 처리됩니다. 고르기 화면에서 서버 워커 수를 확인해 부족하면 안내 문구가 나옵니다.
+- 그래서 `backend/.env.example` 의 `WORKER_COUNT` 기본값을 **2** 로 올렸습니다. 이미 쓰던 `backend/.env` 도 `WORKER_COUNT=2` 로 바꾸고 backend 를 다시 시작하세요. 워커마다 OCR 모델을 따로 불러오므로 메모리를 약 1.5GB 더 씁니다.
+- OCR 은 CPU 와 메모리를 많이 씁니다. 이 PC(i5-6500, 4코어) 처럼 CPU 로만 돌리면 두 파일이 CPU 를 나눠 쓰므로, 동시에 해도 전체 시간이 크게 줄지 않을 수 있습니다.
+- 서버에는 기존의 파일 1개 업로드 API(`POST /api/documents`)를 파일마다 부릅니다. API 는 바뀌지 않았습니다.
+- 순서대로 방식에서 변환 중에 다른 메뉴로 가거나 창을 닫으면 **아직 올리지 않은 파일은 변환되지 않습니다** (이미 올린 파일은 서버에서 계속 처리되고 게시판에 남습니다). 그래서 변환 중에는 결과 화면을 새 탭으로 열고, 창을 닫으려 하면 브라우저가 한 번 묻습니다.
+- 폴더를 고를 때 Chrome·Edge 가 "파일 N개를 이 사이트에 업로드할까요?" 하고 묻습니다. 실제로는 체크한 파일만 서버로 보냅니다.
+- 최대 개수는 `frontend/.env` 의 `VITE_MAX_BATCH_FILES` 로 바꿉니다.
+
+### 화면 메뉴와 변환 결과 게시판
+
+맨 위 메뉴로 화면을 바꿉니다 (React Router). 화면마다 주소가 있어서 새로고침·뒤로 가기·즐겨찾기를 해도 같은 화면이 열립니다.
+
+| 메뉴 | 주소 | 화면 |
+|---|---|---|
+| OCR 변환 | `/` | 파일 업로드 (1개, 또는 폴더에서 골라 차례대로) |
+| | `/documents/{doc_id}` | 업로드한 문서의 진행 상태 → 결과 화면 |
+| | `/?batch=id1,id2` | 폴더 일괄 변환 목록 (결과 화면에서 돌아올 때) |
+| | `/documents/{doc_id}?batch=id1,id2` | 일괄 변환한 파일의 결과 화면 + 목록/이전/다음 파일 막대 |
+| 변환 결과 게시판 | `/board` | 변환이 끝난 문서 목록 (최신 업로드 순) |
+| | `/board/{doc_id}` | 상세보기: DB(`extracted_texts`)에 저장된 변환 텍스트. 탭으로 나뉜 줄은 표로 보여 줌 |
+
+- **검색**: 파일명은 SQL `LIKE '%입력%'` 부분 일치입니다 (영문 대소문자 구분 없음, 입력한 `%` `_` 는 글자 그대로 찾음). 날짜는 **업로드 날짜** 기간이고 시작일·끝일을 모두 포함하며, 둘 중 하나만 넣어도 됩니다.
+- 검색 조건과 페이지는 주소에 남습니다 (예: `/board?file_name=보고서&date_from=2026-11-01&page=2`). 상세보기에서 **← 목록** 을 누르면 보던 검색 결과·페이지로 돌아옵니다.
+- **페이지**: 한 페이지에 20건, 아래 페이지 번호는 10개씩 묶어 숫자로 보여 줍니다 (`« 처음 ‹ 이전 1 2 … 10 다음 › 끝 »`). 이전/다음은 한 페이지씩 움직이고, 10페이지에서 다음을 누르면 11~20 묶음이 보입니다. 건수는 `BoardPage.jsx` 의 `PAGE_SIZE`, 번호 묶음 크기는 `PAGE_GROUP` 으로 바꿉니다.
+- 상세보기의 **결과 화면에서 열기** 는 원본 이미지·블록 수정·다운로드가 있는 결과 화면(`/documents/{doc_id}`)으로 갑니다.
+
 ---
 
 ## 5. 실행
@@ -245,6 +301,7 @@ cd frontend
 npm run dev
 ```
 브라우저에서 http://localhost:5173 → 오른쪽 위가 "● OCR 준비 완료" 가 되면 파일을 올립니다.
+여러 파일은 업로드 화면 아래 **📁 폴더에서 골라 변환** 으로 올립니다. `WORKER_COUNT=2` 이면 backend 시작 때 워커 2개가 각각 모델을 불러오므로, 로그에 "모델 로딩 완료" 가 두 번 나옵니다.
 
 > `--reload` 옵션은 코드를 고칠 때마다 서버와 워커(모델)를 다시 띄우므로 개발 중에만 쓰세요.
 
@@ -267,6 +324,8 @@ npm run dev
 |---|---|---|
 | GET | `/api/health` | 서버·모델 준비 상태 (준비 전 503) |
 | POST | `/api/documents` | 파일 1개 + `language`(auto/ko/en) → `doc_id` (202, 처리는 백그라운드) |
+| GET | `/api/documents?file_name=&date_from=&date_to=&page=1&size=20` | 변환 결과 게시판 목록. 파일명은 부분 일치(LIKE), 날짜는 업로드일 기간(YYYY-MM-DD, 양 끝 포함) |
+| GET | `/api/documents/{doc_id}/text` | DB(extracted_texts)에 저장된 변환 텍스트 (게시판 상세보기) |
 | GET | `/api/documents/{doc_id}/status` | `queued/analyzing/processing/merging/done/failed`, 진행률, 실패 사유 |
 | GET | `/api/documents/{doc_id}/structure` | structure.json |
 | GET | `/api/documents/{doc_id}/blocks` | 전체 블록 + 결과 (화면용) |
@@ -303,8 +362,9 @@ python -m pytest -m "not models"    # 실제 모델 없이 빠르게 (약 1분)
 | `test_stage2_process.py` | crop·결과 JSON, confidence, 표 셀/병합, 이미지, 블록 실패 격리, (실제 모델) 한/영·표 인식 |
 | `test_stage3_merge.py` | order 순서, txt/md, 구분선, 디버그 주석, DB 저장, (실제 모델) 30초 안에 끝나는지 |
 | `test_rules.py` | 규칙 1~4 (retry 후 번호 불변, 낮은 confidence → 추출 실패, bbox null, .env/.gitignore) |
-| `test_runtime.py` | health not_ready→ready, 모델 한 번만 로딩, **시간 초과 시 실제 중단 + 다음 파일 정상**, 워커 비정상 종료, 손상 파일, 로그 형식·traceback |
+| `test_runtime.py` | health not_ready→ready, 모델 한 번만 로딩, **시간 초과 시 실제 중단 + 다음 파일 정상**, 워커 비정상 종료, 손상 파일, 로그 형식·traceback, **워커 2개면 두 파일 동시 처리** |
 | `test_chunking.py` | 청크 크기·오버랩, 순서·누락 없음, 제목 붙이기, 작은 표는 소제목과 함께·표는 안 잘림·큰 표만 행 단위 분리, 열 1개 표 = 본문, 페이지 범위, 실패 표시 유지, 잘못된 설정 거절, chunks.json·DB·API, 수정 후 다시 만들기 |
+| `test_board.py` | 게시판 목록(변환된 문서만, 최신순), 파일명 LIKE 부분 일치·특수문자, 업로드 날짜 기간(양 끝 포함), 잘못된 날짜, 페이지, 상세보기 |
 | `test_api_db.py` | 5MB 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
 
 - 시간 초과 테스트는 테스트 시간을 줄이려고 `PROCESS_TIMEOUT_SEC=3` 으로 바꾸고 "120초 걸리는 가짜 파일"을 넣습니다. 30이라는 값도 설정이라 같은 코드가 동작합니다.
@@ -354,4 +414,9 @@ ORDER BY u.id;
 - 언어 auto 에서는 한국어 모델이 한글을 기준 점수 이상으로 읽은 줄은 한국어 결과를 씁니다. 영어 모델은 "324원" 을 "324" 로 읽고도 점수를 더 높게 매기기 때문입니다.
 - 레이아웃 모델이 블록을 하나도 못 찾은 페이지는 페이지 전체를 text 블록 하나로 처리합니다 (`layout_fallback: true`).
 - 읽기 순서(XY-cut)는 일반적인 1단·2단 문서를 기준으로 합니다. 표·그림이 복잡하게 얽힌 잡지형 레이아웃은 순서가 틀릴 수 있습니다.
+- **폴더 일괄 변환**
+  - 폴더 고르기(`webkitdirectory`)는 Chrome·Edge·Firefox 에서 됩니다. 폴더를 끌어다 놓는 방식은 지원하지 않습니다 (버튼으로 고름).
+  - 최대 개수(기본 2)는 화면에서만 막습니다. 서버는 파일을 한 개씩 받으므로 개수를 따로 검사하지 않습니다.
+  - "동시에" 의 실제 동시 처리 수는 `WORKER_COUNT` 입니다. CPU 만 쓰는 PC 에서는 두 파일이 CPU 를 나눠 써서 전체 시간이 크게 줄지 않을 수 있고, 워커마다 메모리를 약 1.5GB 씁니다. 메모리가 부족한 PC 는 `WORKER_COUNT=1` 로 두고 순서대로 방식을 쓰세요.
+  - 고르기 단계의 목록(체크한 파일)은 새로고침하면 사라집니다. 변환을 시작한 뒤에는 주소(`?batch=`)에 남아서 새로고침·뒤로 가기를 해도 결과 목록이 다시 보입니다.
 - 처리 로직(`runner.run_document`)은 API 와 분리돼 있어, `worker.py` 만 Celery/RQ 로 바꾸면 작업 큐로 옮길 수 있습니다.

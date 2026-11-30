@@ -44,6 +44,17 @@ export const api = {
     return request('/documents', { method: 'POST', body: form })
   },
 
+  /** 변환 결과 게시판 목록. fileName 은 부분 일치(LIKE), dateFrom/dateTo 는 'YYYY-MM-DD' (업로드 날짜, 양 끝 포함) */
+  documents({ fileName = '', dateFrom = '', dateTo = '', page = 1, size = 20 } = {}) {
+    const q = new URLSearchParams({ page, size })
+    if (fileName) q.set('file_name', fileName)
+    if (dateFrom) q.set('date_from', dateFrom)
+    if (dateTo) q.set('date_to', dateTo)
+    return request(`/documents?${q}`)
+  },
+  /** 게시판 상세보기: DB 에 저장된 변환 텍스트 */
+  documentText: (docId) => request(`/documents/${docId}/text`),
+
   status: (docId) => request(`/documents/${docId}/status`),
   blocks: (docId) => request(`/documents/${docId}/blocks`),
   block: (docId, blockId) => request(`/documents/${docId}/blocks/${blockId}`),

@@ -3,6 +3,8 @@
 문서 업로드·상태·결과 조회·블록 retry/수정 API.
 
   POST  /api/documents                              파일 1개 업로드 (+language) → doc_id. 처리는 백그라운드에서
+  GET   /api/documents?file_name=&date_from=&date_to=&page=&size=   변환 결과 게시판 목록 (파일명 LIKE, 업로드 날짜 기간)
+  GET   /api/documents/{doc_id}/text                DB 에 저장된 변환 텍스트 (게시판 상세보기)
   GET   /api/documents/{doc_id}/status              진행 상태
   GET   /api/documents/{doc_id}/structure           블록 구조 (structure.json)
   GET   /api/documents/{doc_id}/blocks              모든 블록 + 결과 (화면 그리기용)
@@ -20,10 +22,11 @@ API 함수는 "요청이 올바른지 검사하고, pipeline 의 함수를 부�
 """
 import io
 import uuid
+from datetime import date
 import zipfile
 
 import pymupdf
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 
 from app import db
@@ -171,6 +174,48 @@ async def upload_document(
         {"doc_id": doc_id, "file_id": file_id, "file_name": name, "file_type": file_type, "file_path": str(path), "language": language},
     )
     return {"doc_id": doc_id, "file_id": file_id, "file_name": name, "status": "queued"}
+
+
+# ---------------------------------------------------------------------
+# 변환 결과 게시판
+# ---------------------------------------------------------------------
+
+
+@router.get("")
+def list_documents(
+    request: Request,
+    file_name: str | None = Query(None, max_length=255, description="파일명 일부 (LIKE 부분 일치)"),
+    date_from: date | None = Query(None, description="업로드 날짜 시작 YYYY-MM-DD (포함)"),
+    date_to: date | None = Query(None, description="업로드 날짜 끝 YYYY-MM-DD (포함)"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+):
+    """
+    변환이 끝난 문서 목록. 날짜를 date 형식으로 받는 이유: '2026-13-01' 같은 잘못된 값은 FastAPI 가 422 로 자동 거절해 준다.
+    """
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(400, "시작 날짜가 끝 날짜보다 늦습니다.")
+    name = (file_name or "").strip() or None
+    total, items = db.search_converted(
+        request.app.state.settings.DB_PATH,
+        file_name=name,
+        date_from=date_from.isoformat() if date_from else None,
+        date_to=date_to.isoformat() if date_to else None,
+        limit=size,
+        offset=(page - 1) * size,
+    )
+    return {"total": total, "page": page, "size": size, "items": items}
+
+
+@router.get("/{doc_id}/text")
+def get_document_text(request: Request, doc_id: str):
+    """게시판 상세보기. 화면에서 다시 합치지 않고 DB(extracted_texts)에 저장된 결과를 그대로 돌려준다."""
+    if not is_valid_doc_id(doc_id):
+        raise HTTPException(404, "문서를 찾을 수 없습니다.")
+    row = db.get_converted(request.app.state.settings.DB_PATH, doc_id)
+    if not row:
+        raise HTTPException(404, "변환 결과가 없는 문서입니다.")
+    return row
 
 
 # ---------------------------------------------------------------------

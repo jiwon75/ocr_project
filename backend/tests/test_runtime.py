@@ -137,3 +137,25 @@ def test_log_format_has_all_fields(settings, tmp_path):
 
 def samples_red():
     return (255, 0, 0)
+
+
+def test_two_workers_process_files_at_the_same_time(settings, tmp_path):
+    """WORKER_COUNT=2 이면 파일 두 개를 한꺼번에 올렸을 때 둘 다 동시에 처리 중인 순간이 있어야 한다 (폴더 일괄 변환 "동시에")."""
+    settings.WORKER_COUNT = 2
+    with _client(settings, "tests.fakes:make_slow_engines") as client:
+        end = time.monotonic() + 60
+        while client.get("/api/health").json()["workers"]["ready"] < 2:
+            assert time.monotonic() < end, "워커 2개가 준비되지 않음"
+            time.sleep(0.2)
+        docs = [_upload(client, samples.make_fake_page(tmp_path / f"p{i}.png"))["doc_id"] for i in range(2)]
+        both_running = False
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            states = [client.get(f"/api/documents/{d}/status").json()["status"] for d in docs]
+            if all(s in ("analyzing", "processing", "merging") for s in states):
+                both_running = True
+            if all(s in ("done", "failed") for s in states):
+                break
+            time.sleep(0.1)
+        assert states == ["done", "done"]
+        assert both_running, "두 파일이 동시에 처리되지 않았다"
