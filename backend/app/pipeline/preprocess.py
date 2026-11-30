@@ -92,6 +92,45 @@ def _from_pdf(file_path: Path, storage: DocStorage, settings: Settings) -> dict:
     return {"kind": "pdf", "pages": pages, "hwp_blocks": None}
 
 
+# 글자 사이 빈칸이 글자 크기의 이 비율보다 넓으면, 공백 문자가 없어도 띄어 쓴 것으로 본다.
+# 같은 낱말 안 글자 사이는 -0.03~0.03 정도, 띄어 쓴 자리는 0.2 이상이었다 (SQLD 요약노트 목차, 크기 16pt 에서 -0.4~0.4 / 3.4~3.8pt)
+GAP_SPACE_RATIO = 0.12
+
+
+def _words_with_gap_spaces(page) -> list[tuple]:
+    """
+    page.get_text("words") 와 같은 모양의 단어 목록을 글자 단위 정보(rawdict)로 만든다.
+    공백 문자로 나누는 것에 더해, 공백 문자 없이 글자 사이를 벌려 띄어 쓴 곳도 나눈다.
+    (실제 사례: SQLD 요약노트 목차가 PDF 에 "데이터모델링의이해" 처럼 공백 없이 저장돼 있었는데,
+     글자 위치로는 "데이터 모델링의 이해" 로 띄어져 있었다)
+    """
+    words = []
+    for b_no, block in enumerate(page.get_text("rawdict")["blocks"]):
+        for l_no, line in enumerate(block.get("lines", [])):
+            current, prev, size, w_no = [], None, 0.0, 0
+            pieces = []
+            for span in line["spans"]:
+                for ch in span["chars"]:
+                    c, box = ch["c"], ch["bbox"]
+                    if c.isspace():
+                        if current:
+                            pieces.append(current)
+                        current, prev = [], None
+                        continue
+                    if prev is not None and box[0] - prev[2] > GAP_SPACE_RATIO * max(span["size"], 1.0):
+                        pieces.append(current)
+                        current = []
+                    current.append((c, box))
+                    prev = box
+            if current:
+                pieces.append(current)
+            for piece in pieces:
+                words.append((min(b[0] for _, b in piece), min(b[1] for _, b in piece), max(b[2] for _, b in piece),
+                              max(b[3] for _, b in piece), "".join(c for c, _ in piece), b_no, l_no, w_no))
+                w_no += 1
+    return words
+
+
 def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float) -> list[dict]:
     """
     디지털 PDF 페이지에서 bbox(픽셀 좌표) 안에 있는 단어를 꺼내 "줄" 목록으로 돌려준다.
@@ -105,7 +144,7 @@ def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float) -> li
     """
     x1, y1, x2, y2 = (v / scale for v in bbox_px)
     with pymupdf.open(pdf_path) as doc:
-        words = doc[page_no - 1].get_text("words")  # (x0, y0, x1, y1, 단어, 블록번호, 줄번호, 단어번호)
+        words = _words_with_gap_spaces(doc[page_no - 1])  # (x0, y0, x1, y1, 단어, 블록번호, 줄번호, 단어번호)
     lines: dict[tuple, list] = {}
     for wx0, wy0, wx1, wy1, word, block_no, line_no, word_no in words:
         cx, cy = (wx0 + wx1) / 2, (wy0 + wy1) / 2

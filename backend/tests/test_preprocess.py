@@ -169,3 +169,21 @@ def test_hwp_binary_records_paragraph_and_table():
 def test_hwp_para_text_skips_control_chars():
     data = _text("가") + struct.pack("<H", 11) + b"\0" * 14 + _text("나") + struct.pack("<H", 9) + b"\0" * 14 + _text("다")
     assert decode_para_text(data) == "가나\t다"
+
+
+def test_text_layer_spaces_from_letter_gaps(tmp_path):
+    """SQLD 요약노트: PDF 에 "데이터모델링의이해" 처럼 공백 없이 저장됐지만 글자 위치는 띄어져 있었다 → 띄어쓰기를 살린다."""
+    import pymupdf
+    from app.pipeline.preprocess import pdf_words_in_bbox
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=200)
+    x = 20
+    for word in ("ABC", "DEF"):
+        for ch in word:
+            page.insert_text((x, 50), ch, fontsize=16)
+            x += 10  # 같은 낱말 안: 글자 폭과 거의 붙음
+        x += 3.5  # 낱말 사이: 공백 문자 없이 글자 크기의 0.2 배쯤 벌어짐 (PyMuPDF 기본 단어 나누기는 못 찾는 폭)
+    doc.save(tmp_path / "t.pdf")
+    lines = pdf_words_in_bbox(tmp_path / "t.pdf", 1, [0, 0, 400, 200], 1.0)
+    assert [l["text"] for l in lines] == ["ABC DEF"]
