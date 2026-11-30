@@ -416,6 +416,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         top = min((l["box"][1] for c in cells for l in c["_lines"]), default=0)
         caption_lines += [l for l in unassigned if l["box"][3] <= top]
         unassigned = [l for l in unassigned if l["box"][3] > top] + tail_extra
+        # 구조 모델이 맨 위·아래 행을 통째로 놓쳐 그 행 글자가 표 밖으로 나온 경우, 열 자리에 맞으면 행으로 되살린다
+        cells, n_rows, caption_lines, unassigned = recover_edge_rows(cells, n_rows, n_cols, caption_lines, unassigned)
         result["grid_source"] = "structure"
     else:
         # 구조도 못 알아내고 글자 줄로도 표 모양이 안 나오면 표 전체를 실패로 둔다.
@@ -639,6 +641,67 @@ def _row_pieces(lines: list[dict], threshold: float, agg: str) -> tuple[list[dic
     for line in sort_lines(keep):
         rows.setdefault(line["row"], []).append(line)
     return [_judged_piece(rows[r], threshold, agg) for r in sorted(rows)], dropped
+
+
+def _column_ranges(cells: list[dict], n_cols: int) -> list[list[float]] | None:
+    """한 칸짜리 셀 상자로 열마다 가로 범위를 구한다. 상자가 없는 열이 있으면 None."""
+    ranges = []
+    for col in range(n_cols):
+        boxes = [c["box"] for c in cells if c["col"] == col and c.get("colspan", 1) == 1 and c.get("box")]
+        if not boxes:
+            return None
+        ranges.append([min(b[0] for b in boxes), max(b[2] for b in boxes)])
+    return ranges
+
+
+def recover_edge_rows(cells: list[dict], n_rows: int, n_cols: int, above: list[dict], below: list[dict]):
+    """
+    구조 모델이 표의 맨 위·맨 아래 행을 놓쳐 그 행 글자가 표 밖(제목·자막 자리)으로 나온 경우 행으로 되살린다.
+    실제 사례: SQLD 요약노트 4쪽 "모델링의 3단계" 표(개념적/논리적/물리적 3행)를 2행으로 읽어,
+    "개념적 모델링 / 업무적 & 전사적 관점에서 모델링 ..." 이 표 위 글자로 나왔다.
+    조건: 표 밖 줄들이 모두 한 열 안에 들어가고, 두 열 이상에 글자가 있으며, 표와 바로 붙어 있을 때만.
+    (가운데 정렬 제목처럼 여러 열에 걸치거나 한 열에만 있는 글자는 그대로 표 밖에 둔다)
+    돌려주는 값: (셀 목록, 행 수, 표 위 줄, 표 아래 줄)
+    """
+    ranges = _column_ranges(cells, n_cols) if n_cols >= 2 else None
+    if not ranges or not cells:
+        return cells, n_rows, above, below
+
+    def as_row(group):
+        if not group:
+            return None
+        per_col: dict[int, list[dict]] = {}
+        for l in group:
+            x0, x1 = l["box"][0], l["box"][2]
+            fits = [i for i, (a, b) in enumerate(ranges) if _x_overlap([x0, x1], [a, b]) >= 0.9]
+            if len(fits) != 1:
+                return None
+            per_col.setdefault(fits[0], []).append(l)
+        return per_col if len(per_col) >= 2 else None
+
+    def make_row(per_col, group, row):
+        y0, y1 = min(l["box"][1] for l in group), max(l["box"][3] for l in group)
+        return [{"row": row, "col": i, "rowspan": 1, "colspan": 1, "box": [a, y0, b, y1],
+                 "_lines": per_col.get(i, [])} for i, (a, b) in enumerate(ranges)]
+
+    heights = [l["box"][3] - l["box"][1] for l in above + below] or [0]
+    gap_max = 2 * sorted(heights)[len(heights) // 2]
+    top = min(c["box"][1] for c in cells)
+    bottom = max(c["box"][3] for c in cells)
+
+    per_col = as_row(above)
+    if per_col and top - max(l["box"][3] for l in above) <= gap_max:
+        for c in cells:
+            c["row"] += 1
+        cells = make_row(per_col, above, 0) + cells
+        n_rows += 1
+        above = []
+    per_col = as_row(below)
+    if per_col and min(l["box"][1] for l in below) - bottom <= gap_max:
+        cells = cells + make_row(per_col, below, n_rows)
+        n_rows += 1
+        below = []
+    return cells, n_rows, above, below
 
 
 def _strip_sparse_edge_rows(cells: list[dict], n_rows: int):

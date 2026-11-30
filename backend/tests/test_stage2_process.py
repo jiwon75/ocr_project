@@ -425,3 +425,28 @@ def test_table_bullet_marks_are_removed():
     kept, dropped = drop_bullet_marks(lines)
     assert [l["text"] for l in kept] == ["GROUP BY, HAVING 절", "함수", "GROUP BY", "-"]  # "-" 는 값일 수 있어 둔다
     assert [l["text"] for l in dropped] == ["·"] and kept[1]["ocr_raw_text"] == "·함수"
+
+
+def test_table_missed_edge_row_is_recovered():
+    """SQLD 요약노트 4쪽 "모델링의 3단계": 구조 모델이 첫 행(개념적 모델링)을 놓쳐 그 글자가 표 위로 나왔다. 열 자리에 맞으면 행으로 되살린다."""
+    from app.pipeline.processors.table import recover_edge_rows
+
+    def line(t, box):
+        return {"text": t, "box": box}
+
+    cells = [{"row": 0, "col": 0, "rowspan": 1, "colspan": 1, "box": [7, 133, 222, 226], "_lines": [line("논리적 모델링", [68, 126, 183, 153])]},
+             {"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "box": [214, 127, 739, 219], "_lines": [line("식별자를 도출", [244, 126, 693, 153])]},
+             {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "box": [5, 222, 230, 306], "_lines": [line("물리적 모델링", [68, 226, 183, 253])]},
+             {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "box": [211, 215, 739, 297], "_lines": [line("데이터베이스 실제 구축", [244, 226, 436, 253])]}]
+    above = [line("개념적 모델링", [67, 26, 184, 53]), line("업무적 & 전사적 관점에서 모델링", [244, 26, 518, 53]),
+             line("엔터티, 속성 도출하여 ERD 작성", [244, 79, 505, 106])]
+    out, n_rows, head, tail = recover_edge_rows([dict(c) for c in cells], 2, 2, above, [])
+    assert n_rows == 3 and head == [] and tail == []
+    first = {c["col"]: [l["text"] for l in c["_lines"]] for c in out if c["row"] == 0}
+    assert first == {0: ["개념적 모델링"], 1: ["업무적 & 전사적 관점에서 모델링", "엔터티, 속성 도출하여 ERD 작성"]}
+    assert sorted(c["row"] for c in out if c["col"] == 0) == [0, 1, 2]
+
+    # 여러 열에 걸친 제목은 표 밖에 그대로 둔다
+    title = [line("모델링의 3단계", [150, 90, 400, 115])]
+    out, n_rows, head, _ = recover_edge_rows([dict(c) for c in cells], 2, 2, title, [])
+    assert n_rows == 2 and head == title
