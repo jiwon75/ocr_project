@@ -60,6 +60,86 @@ def test_small_line_next_to_big_line_is_kept():
     assert [b["bbox"] for b in found] == [[1230, 72, 1442, 199]]
 
 
+def test_phone_capture_keeps_tab_names_and_drops_icons():
+    """쇼핑앱 캡처(1206×2622): 탭 이름("리뷰 145", "사이즈", 높이 45)은 블록으로 남기고, 홈·검색 아이콘("AQ" 로 읽힘)은 뺀다.
+    작은 글자 기준은 페이지의 짧은 변(폭) × 비율이다."""
+    import numpy as np
+    from app.pipeline.layout import uncovered_text_blocks
+
+    boxes = {"리뷰 145": [380, 360, 525, 405], "사이즈": [700, 360, 805, 405], "문의": [1020, 360, 1090, 405],
+             "AQ": [808, 216, 1012, 295], "OK": [500, 1200, 560, 1250],
+             "<": [57, 227, 110, 295], "Q": [957, 236, 1025, 288],
+             "heart": [79, 2345, 153, 2418], "4.3천": [79, 2425, 170, 2470], "선물하기": [225, 2425, 365, 2470],
+             "91": [1050, 60, 1120, 105]}
+    reads = {"heart": ("0", 0.16, 0.68), "91": ("91", 0.99, 0.99), "AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.65, 0.99), "<": ("<", 0.99, 0.99), "Q": ("Q", 0.99, 0.99)}
+
+    class _Eng:
+        def detect_text(self, page):
+            if page.shape[0] != 2622:
+                return []  # 묶음을 잘라 다시 찾는 경우: 여기서는 찾은 글자가 없다고 본다(묶음 그대로)
+            self.order = list(boxes)
+            return [list(b) for b in boxes.values()]
+
+        def recognize(self, images, language):
+            out = []
+            names = [n for n in self.order if (boxes[n][2] - boxes[n][0]) <= 3 * (boxes[n][3] - boxes[n][1])]
+            for n in names:
+                text, ko, en = reads.get(n, (n, 0.99, 0.5))
+                out.append({"text": text, "confidence": max(ko, en), "lang": "en",
+                            "candidates": {"ko": {"text": text, "confidence": ko}, "en": {"text": text, "confidence": en}}})
+            return out
+
+    found = uncovered_text_blocks(_Eng(), np.zeros((2622, 1206, 3), np.uint8), [], "ocr", 0.03)
+    bboxes = [b["bbox"] for b in found]
+    for name in ("AQ", "<", "Q", "heart"):  # 아이콘은 빠진다
+        assert boxes[name] not in bboxes, name
+    # 나란히 놓인 버튼 이름("4.3천", "선물하기")은 글자 높이보다 멀리 떨어져 있으면 따로 블록이 된다
+    for name in ("리뷰 145", "사이즈", "문의", "OK", "4.3천", "선물하기", "91"):
+        assert boxes[name] in bboxes, name
+
+
+def test_scattered_boxes_far_apart_are_not_a_table():
+    """화면 위 아이콘·탭 줄과 화면 아래 버튼 글자가 열을 맞춘 것처럼 보여도, 행 사이가 멀면 표가 아니다."""
+    from app.pipeline.layout import _table_from_boxes
+
+    boxes = [[57, 227, 110, 295], [400, 234, 470, 302], [700, 236, 770, 288], [1000, 236, 1070, 290],
+             [60, 361, 200, 420], [380, 356, 520, 426], [690, 357, 800, 430], [1000, 357, 1100, 430],
+             [60, 1800, 180, 1840], [700, 1800, 820, 1840], [60, 2400, 180, 2440], [380, 2400, 520, 2440]]
+    assert _table_from_boxes(boxes) is None
+
+
+def test_icon_next_to_text_is_trimmed_from_block():
+    """"무료배송 🚚" 배지: 페이지에서는 글자와 트럭 아이콘이 한 상자로 잡히지만, 잘라서 다시 찾으면 나뉜다.
+    트럭("tb", 한국어 모델은 못 읽음)은 상자에서 빼고 "무료배송" 만 블록으로 둔다."""
+    import numpy as np
+    from app.pipeline.layout import uncovered_text_blocks
+
+    page = np.zeros((2622, 1206, 3), np.uint8)
+    badge = [923, 2285, 1150, 2360]
+
+    class _Eng:
+        def detect_text(self, img):
+            if img.shape[0] == 2622:
+                return [list(badge)]  # 페이지에서는 한 상자
+            return [[30, 27, 174, 79], [166, 37, 217, 73]]  # 잘라서 찾으면 글자 / 트럭 (crop 좌표)
+
+        def recognize(self, images, language):
+            out = []
+            for im in images:
+                if im.shape[1] > 2 * im.shape[0]:
+                    out.append({"text": "무료배송", "confidence": 0.99, "lang": "ko",
+                                "candidates": {"ko": {"text": "무료배송", "confidence": 0.99}, "en": {"text": "EH", "confidence": 0.2}}})
+                else:
+                    out.append({"text": "tb", "confidence": 0.57, "lang": "en",
+                                "candidates": {"ko": {"text": "", "confidence": 0.0}, "en": {"text": "tb", "confidence": 0.57}}})
+            return out
+
+    found = uncovered_text_blocks(_Eng(), page, [], "ocr", 0.03)
+    assert len(found) == 1
+    x0, y0 = badge[0] - 4, badge[1] - 4
+    assert found[0]["bbox"] == [x0 + 30, y0 + 27, x0 + 174, y0 + 79]
+
+
 def _b(name, x1, y1, x2, y2):
     return {"name": name, "bbox": [x1, y1, x2, y2]}
 

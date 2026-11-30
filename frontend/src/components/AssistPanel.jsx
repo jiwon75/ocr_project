@@ -79,6 +79,7 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
   const pendingSuggestions = suggestions.filter((s) => !s.applied)
   const ocrCandidates = jobs.ocr?.candidates ?? []
   const pendingOcr = ocrCandidates.filter((item) => !item.applied && item.applicable !== false && item.recognized?.trim())
+  const selectedLowResolution = ocrTargets.filter((target) => selectedOcr.has(target.block_id) && target.low_resolution)
 
   const toggle = (sid) =>
     setChecked((prev) => {
@@ -190,6 +191,11 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
               </ul>
             )}
           </div>
+          {selectedLowResolution.length > 0 && (
+            <p className="assist-ocr-warning" role="status">
+              <strong>결과 개선이 어려울 수 있어요:</strong> {selectedLowResolution.map((target) => `${target.block_id} (${target.width}×${target.height}px, 기존 OCR 신뢰도 ${Math.round(target.confidence * 100)}%)`).join(', ')} 블록은 원본 crop 이 작고 기본 OCR 신뢰도도 낮습니다. AI에 확대해 보내도 원본에 없는 글자 정보가 복원되지는 않아, 결과가 기존 OCR보다 나아지지 않거나 더 틀릴 수 있습니다. 그래도 AI OCR은 실행할 수 있습니다.
+            </p>
+          )}
           <div className="row">
             <button onClick={() => start('summary')} disabled={!usable || isRunning(summary)}>
               {isRunning(summary) ? '요약 중...' : summary?.state === 'done' ? '요약 다시 만들기' : '요약 만들기'}
