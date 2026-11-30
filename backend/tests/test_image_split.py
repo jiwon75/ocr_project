@@ -66,3 +66,19 @@ def test_pdf_image_rects(tmp_path):
     doc.save(tmp_path / "t.pdf")
     rects = pdf_image_rects(tmp_path / "t.pdf", 1, 200 / 72)
     assert sorted(r[0] for r in rects) == [186.4, 532.2, 865.3]
+
+
+def test_image_noise_fragments_are_dropped():
+    """p4-b002: 사진의 땋은 머리·후드 끈이 "- 1 S V 8" 로 읽혔다. 한 글자 조각과 신뢰도 낮은 조각은 그림 속 글자에서 뺀다."""
+    from app.pipeline.processors.common import join_lines, sort_lines
+    from app.pipeline.processors.image import filter_noise_lines
+
+    rows = [("-", 0.91, 100), ("1", 0.95, 150), ("S", 0.88, 200), ("V", 0.62, 250), ("8", 0.97, 300),
+            ("NIKE STORM-FIT SWIFT", 0.98, 600), ("흐릿", 0.4, 900)]
+    lines = sort_lines([{"text": t, "confidence": c, "box": [x, 1000, x + 30, 1040]} for t, c, x in rows])
+    kept, dropped = filter_noise_lines(lines, 2, 0.8)
+    assert join_lines(kept) == "NIKE STORM-FIT SWIFT"
+    assert [l["text"] for l in dropped] == ["-", "1", "S", "V", "8", "흐릿"]  # 버린 것도 남긴다
+    # 차트는 막대 값 "1", "4" 같은 한 글자가 진짜 글자이므로 길이 기준을 쓰지 않는다
+    kept, _ = filter_noise_lines(lines, 2, 0.8, keep_short=True)
+    assert [l["text"] for l in kept] == ["1", "S", "8", "NIKE STORM-FIT SWIFT"]

@@ -101,6 +101,28 @@ def chart_to_table(lines: list[dict], threshold: float) -> dict | None:
     return {"n_rows": len(cats) + 1, "n_cols": n_series + 1, "cells": cells}
 
 
+_CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
+
+
+def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float, keep_short: bool = False) -> tuple[list[dict], list[dict]]:
+    """
+    그림 속 글자에서 잡음 조각을 걸러낸다. 돌려주는 값: (남길 줄, 버린 줄)
+    (실제 사례: 'TR 심화 STORM-FIT 완전 정복.pdf' 4쪽 p4-b002 사진에서 땋은 머리·후드 끈이 글자로 검출되어
+     "- 1 S V 8 NIKE STORM-FIT SWIFT" 로 나왔다. 실제 글자는 "NIKE STORM-FIT SWIFT" 뿐)
+      - 글자(한글·영문·숫자)가 min_chars 개보다 적은 조각: "-", "S", "8" 같은 한 글자 조각 (keep_short 면 이 기준은 안 씀)
+      - 신뢰도가 min_confidence 보다 낮은 조각
+    [규칙 2] 버린 줄도 지우지 않고 결과 JSON(ocr_dropped_lines)에 남긴다.
+    """
+    kept, dropped = [], []
+    for l in lines:
+        n = len(_CHAR_RE.findall(l.get("text") or ""))
+        conf = l.get("confidence")
+        too_short = not keep_short and min_chars > 0 and n < min_chars
+        too_unsure = min_confidence > 0 and conf is not None and conf < min_confidence
+        (dropped if too_short or too_unsure or n == 0 else kept).append(l)
+    return kept, dropped
+
+
 def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     """
     받는 값: 처리 상자, 이미지 블록
@@ -133,6 +155,10 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     if block.get("label") == "chart" and lines:
         chart = chart_to_table(lines, ctx.settings.OCR_CONFIDENCE_THRESHOLD)
 
+    # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
+    is_chart = block.get("label") == "chart"
+    lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart)
+
     result.update(
         status="done",
         chart_table=chart,
@@ -140,6 +166,7 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         ocr_text=join_lines(lines),
         ocr_confidence=aggregate_confidence(lines, ctx.settings.OCR_CONFIDENCE_AGG),
         lines=lines,
+        ocr_dropped_lines=dropped,
         ocr_error=ocr_error,
         failure_detail=None if crop is not None else "문서에서 그림 데이터를 찾지 못했습니다 (자리표시자만 남김)",
         processed_at=now(),
