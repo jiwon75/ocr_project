@@ -95,8 +95,11 @@ def table_to_markdown(block_id: str, table: dict) -> str:
         text = _cell_text(block_id, c) if isinstance(c, dict) else ""
         return text.replace("|", "\\|").replace("\n", "<br>")
 
-    lines = ["| " + " | ".join(md_cell(c) for c in grid[0]) + " |", "| " + " | ".join("---" for _ in grid[0]) + " |"]
-    for row in grid[1:]:
+    # 첫 행이 머리 행이 아니면(header_rows=0, 항목 이름 열 표) 빈 머리 행을 두고 모든 행을 본문으로 쓴다
+    head = grid[0] if table.get("header_rows", 1) else [None] * len(grid[0])
+    body = grid[1:] if table.get("header_rows", 1) else grid
+    lines = ["| " + " | ".join(md_cell(c) for c in head) + " |", "| " + " | ".join("---" for _ in grid[0]) + " |"]
+    for row in body:
         lines.append("| " + " | ".join(md_cell(c) for c in row) + " |")
     return "\n".join(lines)
 

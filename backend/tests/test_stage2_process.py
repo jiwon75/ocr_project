@@ -450,3 +450,40 @@ def test_table_missed_edge_row_is_recovered():
     title = [line("모델링의 3단계", [150, 90, 400, 115])]
     out, n_rows, head, _ = recover_edge_rows([dict(c) for c in cells], 2, 2, title, [])
     assert n_rows == 2 and head == title
+
+
+def test_table_continuation_lines_and_label_first_row():
+    """SQLD 요약노트 5쪽 "단일/복합/다중값 속성" 표: 칸 상자가 첫 줄에만 맞아 "ex) ..." 줄이 표 밖으로 나왔고, 첫 행이 머리 행으로 그려졌다."""
+    from app.pipeline.processors.table import attach_continuation_lines, header_rows
+
+    def line(t, box):
+        return {"text": t, "box": box}
+
+    def cell(r, c, box, *ls):
+        return {"row": r, "col": c, "rowspan": 1, "colspan": 1, "box": box, "_lines": list(ls)}
+
+    cells = [cell(0, 0, [7, 18, 140, 81], line("단일 속성", [46, 24, 125, 51])),
+             cell(0, 1, [216, 32, 604, 54], line("하나의 의미로 구성", [175, 24, 331, 51])),
+             cell(1, 0, [31, 107, 143, 124], line("복합 속성", [46, 98, 124, 124])),
+             cell(1, 1, [199, 100, 631, 127], line("여러 의미가 있음", [175, 98, 315, 124]))]
+    rest = [line("ex) 직원 테이블의 이름", [175, 51, 530, 78]),
+            line("ex) 주소 속성은 도시", [175, 124, 629, 151]),
+            line("표 아래 자막", [175, 200, 400, 227])]  # 위 줄과 떨어져 있다 → 표 밖
+    left = attach_continuation_lines(cells, 2, rest)
+    assert [l["text"] for l in left] == ["표 아래 자막"]
+    assert [l["text"] for l in cells[1]["_lines"]] == ["하나의 의미로 구성", "ex) 직원 테이블의 이름"]
+    assert [l["text"] for l in cells[3]["_lines"]] == ["여러 의미가 있음", "ex) 주소 속성은 도시"]
+    assert header_rows(cells, 2) == 0
+
+    plain = [cell(0, 0, [0, 0, 1, 1], line("과목", [0, 0, 1, 1])), cell(0, 1, [0, 0, 1, 1], line("배점", [0, 0, 1, 1])),
+             cell(1, 0, [0, 2, 1, 3], line("데이터 모델링", [0, 2, 1, 3])), cell(1, 1, [0, 2, 1, 3], line("10", [0, 2, 1, 3]))]
+    assert header_rows(plain, 2) == 1  # 보통 머리 행은 그대로
+
+
+def test_markdown_table_without_header_row():
+    from app.pipeline.merge import table_to_markdown
+
+    table = {"n_rows": 2, "n_cols": 2, "header_rows": 0, "cells": [
+        {"row": r, "col": c, "rowspan": 1, "colspan": 1, "status": "done", "text": f"r{r}c{c}"} for r in range(2) for c in range(2)]}
+    md = table_to_markdown("b", table).splitlines()
+    assert md[0].replace(" ", "") == "|||" and md[2] == "| r0c0 | r0c1 |" and len(md) == 4

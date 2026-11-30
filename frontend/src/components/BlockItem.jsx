@@ -26,6 +26,8 @@ function TableView({ blockId, result }) {
   for (const c of cells) if (c.row < nRows) rows[c.row].push(c)
   rows.forEach((row) => row.sort((a, b) => a.col - b.col))
   const outside = result.outside_text ?? []
+  // 첫 행이 항목 이름 행이면(header_rows=0) 머리 칸으로 그리지 않는다. 예전 결과는 첫 행을 머리 행으로 본다
+  const headerRows = result.table.header_rows ?? 1
 
   return (
     <div className="table-view">
@@ -42,7 +44,7 @@ function TableView({ blockId, result }) {
                 {row.map((c) => {
                   const cellEdited = c.edited_text != null
                   const failed = c.status === 'failed' && !cellEdited
-                  const Tag = r === 0 ? 'th' : 'td'
+                  const Tag = r < headerRows ? 'th' : 'td'
                   return (
                     <Tag
                       key={c.col}

@@ -412,6 +412,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         result["grid_source"] = "lines"
     elif structure_ok:
         caption_lines = (caption_cell.pop("_lines") if caption_cell is not None else []) + head_extra
+        # 칸 상자가 첫 줄에만 딱 맞게 잡혀 둘째 줄부터("ex) ..." 같은 예시 줄) 칸 밖으로 빠진 경우 같은 칸에 이어 붙인다
+        unassigned = attach_continuation_lines(cells, n_cols, unassigned)
         # 칸에 못 들어간 줄 중 표 첫 행보다 위에 있는 것(화면 제목 옆 배너 등)은 표 위에, 나머지는 표 아래에 쓴다
         top = min((l["box"][1] for c in cells for l in c["_lines"]), default=0)
         caption_lines += [l for l in unassigned if l["box"][3] <= top]
@@ -443,6 +445,7 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
     # 표 칸은 글자가 짧고 머리칸에 꾸밈 글꼴이 많아 점수가 낮게 나온다. 그래서 칸 판정 기준만 따로 둔다
     cell_threshold = ctx.settings.TABLE_CELL_CONFIDENCE_THRESHOLD
     failed_cells = 0
+    heads = header_rows(cells, n_rows)  # 칸 줄(_lines)을 꺼내기 전에 정한다
     for cell in cells:
         cell_lines = sort_lines(cell.pop("_lines"))
         text = join_lines(cell_lines)
@@ -460,7 +463,7 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
             cell["uncertain_text"] = text
         failed_cells += 0 if ok else 1
 
-    table = {"n_rows": n_rows, "n_cols": n_cols, "cells": cells}
+    table = {"n_rows": n_rows, "n_cols": n_cols, "cells": cells, "header_rows": heads}
 
     # 표 위쪽 글자(제목·배너)와 표 영역 안이지만 칸 밖인 글자(자막·단위 표시)는 버리지 않고 3단계에서 표 위·아래에 쓴다.
     # 줄(같은 높이)마다 한 조각으로 만든다. 신뢰도 기준 미달인 조각(로고 일부·아이콘 등 잡음)은 결과에 넣지 않고
@@ -652,6 +655,62 @@ def _column_ranges(cells: list[dict], n_cols: int) -> list[list[float]] | None:
             return None
         ranges.append([min(b[0] for b in boxes), max(b[2] for b in boxes)])
     return ranges
+
+
+def attach_continuation_lines(cells: list[dict], n_cols: int, lines: list[dict]) -> list[dict]:
+    """
+    칸에 못 들어간 줄이 어떤 칸 글자 바로 아래에 붙어 있고 그 칸의 열 안에 들어가면 그 칸의 다음 줄로 넣는다.
+    실제 사례: SQLD 요약노트 5쪽 "단일/복합/다중값 속성" 표에서 구조 모델의 칸 상자가 첫 줄에만 맞아
+    "ex) 직원 테이블의 이름 ..." 같은 둘째·셋째 줄이 모두 표 아래 글자로 나왔다.
+    줄 사이가 줄 높이의 절반 넘게 떨어져 있으면(표 아래 자막 등) 붙이지 않는다.
+    돌려주는 값: 그래도 남은 줄
+    """
+    ranges = _column_ranges(cells, n_cols)
+    if not ranges or not lines:
+        return lines
+    left = []
+    for line in sorted(lines, key=lambda l: l["box"][1]):
+        x0, y0, x1, y1 = line["box"]
+        fits = [i for i, (a, b) in enumerate(ranges) if _x_overlap([x0, x1], [a, b]) >= 0.9]
+        owner = None
+        if len(fits) == 1:
+            above = [c for c in cells if c["col"] <= fits[0] < c["col"] + c.get("colspan", 1) and c["_lines"]
+                     and min(l["box"][1] for l in c["_lines"]) < y0]
+            if above:
+                cell = max(above, key=lambda c: min(l["box"][1] for l in c["_lines"]))
+                last = max(l["box"][3] for l in cell["_lines"])
+                if y0 - last <= 0.5 * (y1 - y0):
+                    owner = cell
+        if owner is not None:
+            owner["_lines"].append(line)
+        else:
+            left.append(line)
+    return left
+
+
+def header_rows(cells: list[dict], n_rows: int) -> int:
+    """
+    첫 행을 머리 행(th)으로 그릴지 정한다. 1 이면 머리 행, 0 이면 첫 행도 보통 행.
+    첫 열이 "단일 속성 / 복합 속성 / 다중값 속성" 처럼 같은 말로 끝나는 항목 이름 열이거나,
+    첫 행에 여러 줄짜리 설명 칸이 있으면 첫 행도 자료 행이다 (머리 행은 짧은 한 줄 이름이다).
+    """
+    if n_rows < 2:
+        return 1
+    first_row = [c for c in cells if c["row"] == 0]
+    if any(len(c["_lines"]) >= 2 for c in first_row if "_lines" in c):
+        return 0
+    first_col = [c for c in sorted(cells, key=lambda c: c["row"]) if c["col"] == 0]
+    names = ["".join(join_lines(sort_lines(c.get("_lines", []))).split()) for c in first_col]
+    if len(first_col) == n_rows and all(names) and all(c.get("rowspan", 1) == 1 for c in first_col):
+        suffix = names[0]
+        for n in names[1:]:
+            k = 0
+            while k < min(len(suffix), len(n)) and suffix[-1 - k] == n[-1 - k]:
+                k += 1
+            suffix = suffix[len(suffix) - k:] if k else ""
+        if len(suffix) >= 2:
+            return 0
+    return 1
 
 
 def recover_edge_rows(cells: list[dict], n_rows: int, n_cols: int, above: list[dict], below: list[dict]):
