@@ -172,6 +172,7 @@ copy .env.example .env
 | `PROCESS_TIMEOUT_SEC` | 120 | 파일 하나(1~3단계) 시간 제한. 스캔본 20쪽 × 약 5초 = 약 100초 |
 | `OCR_CONFIDENCE_THRESHOLD` | 0.8 | 이보다 낮으면 "추출 실패" |
 | `OCR_CONFIDENCE_AGG` | mean | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`) |
+| `IMAGE_REGION_GAP_RATIO` | 2.0 | 그림 속 글자가 세로 빈 띠(줄 높이 × 이 값 이상)로 떨어져 있으면 영역을 나눠 왼쪽→오른쪽 순서로 따로 읽는다 (예: 나란히 놓인 택 3개). 0 이면 나누지 않음 |
 | `WORKER_COUNT` | 2 | 동시에 처리할 파일 수. 폴더 일괄 변환 "동시에" 가 실제로 함께 처리되려면 2 이상 |
 | `DB_PATH` / `STORAGE_DIR` / `LOG_DIR` | ./data/app.db 등 | backend 폴더 기준 |
 | `CORS_ORIGINS` | 5173 포트 | 프론트 주소 (JSON 배열) |

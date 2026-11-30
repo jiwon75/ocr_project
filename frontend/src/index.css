@@ -593,6 +593,10 @@ select {
   color: var(--muted);
   margin: 4px 0;
 }
+.image-regions ol {
+  margin: 2px 0 0;
+  padding-left: 20px;
+}
 .row {
   display: flex;
   gap: 6px;

@@ -58,6 +58,27 @@ export default function PageViewer({ docId, pages, blocks, selectedId, onSelect,
                       <text x={x1 + fontSize * 0.2} y={Math.max(fontSize, y1 - fontSize * 0.3)} fontSize={fontSize} fill="#fff">
                         {b.block_id}
                       </text>
+                      {/* 그림 속 글자 영역이 여럿이면 영역마다 점선 상자와 읽는 순서 번호를 그린다 */}
+                      {(b.result?.ocr_regions?.length ?? 0) > 1 &&
+                        b.result.ocr_regions
+                          .filter((g) => g.bbox)
+                          .map((g) => (
+                            <g key={g.index} className="image-region">
+                              <rect
+                                x={g.bbox[0]}
+                                y={g.bbox[1]}
+                                width={g.bbox[2] - g.bbox[0]}
+                                height={g.bbox[3] - g.bbox[1]}
+                                fill="none"
+                                stroke={color}
+                                strokeWidth={page.width / 800}
+                                strokeDasharray={`${page.width / 200}`}
+                              />
+                              <text x={g.bbox[0]} y={Math.max(fontSize, g.bbox[1] - fontSize * 0.2)} fontSize={fontSize * 0.8} fill={color}>
+                                {g.index + 1}
+                              </text>
+                            </g>
+                          ))}
                     </g>
                   )
                 })}

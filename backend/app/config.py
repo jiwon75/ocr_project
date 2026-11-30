@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     TABLE_STRUCTURE_THRESHOLD: float = 0.5  # 표 구조 인식 점수가 이보다 낮으면 표 블록 실패
     # 표 칸의 신뢰도가 기준 미달일 때 [추출 실패: ...] 대신 읽은 글자 뒤에 (?) 를 붙여 보여 줄지 (예: "짧뽕 (?)")
     TABLE_SHOW_UNCERTAIN_TEXT: bool = True
+    # 그림 하나에 따로 떨어진 글자 묶음이 여럿 있을 때(예: 나란히 놓인 택 3개) 영역별로 나눠 읽는 기준.
+    # 글자 사이 세로 빈 띠의 폭이 "글자 줄 높이(중앙값) × 이 값" 이상이면 다른 영역으로 본다. 0 이면 나누지 않는다
+    IMAGE_REGION_GAP_RATIO: float = 2.0
     # 레이아웃 블록 어디에도 속하지 않은 글자(예: 영상 자막)를 페이지 전체에서 다시 찾아 글자 블록으로 추가할지
     LAYOUT_SWEEP_UNCOVERED_TEXT: bool = True
     # 그렇게 찾은 글자 중 높이가 페이지 높이의 이 비율보다 작은 것은 버린다 (영상 플레이어의 재생 시간 같은 작은 화면 글자).

@@ -164,7 +164,7 @@ export default function BlockItem({ block, selected, onSelect, onRetry, onEdit, 
       )}
 
       {block.type === 'image' && r?.chart_table && <TableView blockId={block.block_id} result={{ table: r.chart_table }} />}
-      {block.type === 'image' && r?.ocr_text && !r?.chart_table && <p className="sub">그림 속 글자: {r.ocr_text}</p>}
+      {block.type === 'image' && r?.ocr_text && !r?.chart_table && <ImageText result={r} />}
 
       <div className="row actions">
         {!editing && !pending && r && (
@@ -205,5 +205,24 @@ export default function BlockItem({ block, selected, onSelect, onRetry, onEdit, 
       )}
       {error && <p className="error">{error}</p>}
     </article>
+  )
+}
+
+/**
+ * 그림 속 글자. 그림 안에 서로 떨어진 글자 묶음(영역)이 여럿이면 영역마다 따로, 왼쪽부터 번호를 붙여 보여 준다.
+ * (예: 나란히 놓인 택 3개 → 택마다 글자를 따로 읽음. 백엔드 processors/image.py split_regions)
+ */
+function ImageText({ result }) {
+  const regions = (result.ocr_regions ?? []).filter((g) => g.text)
+  if (regions.length < 2) return <p className="sub">그림 속 글자: {result.ocr_text}</p>
+  return (
+    <div className="sub image-regions">
+      그림 속 글자 (영역 {regions.length}개, 왼쪽부터):
+      <ol>
+        {regions.map((g) => (
+          <li key={g.index}>{g.text.replace(/\n/g, ' / ')}</li>
+        ))}
+      </ol>
+    </div>
   )
 }
