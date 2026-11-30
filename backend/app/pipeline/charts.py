@@ -299,6 +299,23 @@ def _edit(a: str, b: str) -> int:
     return prev[-1]
 
 
+_CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+_JUNG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"
+_JONG = ["", *"ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"]
+
+
+def _jamo(s: str) -> str:
+    """한글 음절을 자모로 푼다 ("직집" → ㅈㅣㄱㅈㅣㅂ). OCR 은 음절 전체보다 자모 한두 개를 틀리게 읽는 일이 많다."""
+    out = []
+    for ch in s:
+        k = ord(ch) - 0xAC00
+        if 0 <= k < 11172:
+            out += [_CHO[k // 588], _JUNG[(k % 588) // 28], _JONG[k % 28]]
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _label_distance(name: str, entry: str) -> int | None:
     """이름과 목록 이름의 거리. 한글 이름 속 한글 없는 낱말("DE 부격절" 의 DE — 색 바탕 흰 글자를 잘못 읽은 것)은
     목록 이름의 낱말 하나와 맞는 자리로 본다. 낱말 수가 다르면 띄어쓰기를 빼고 비교한다."""
@@ -308,24 +325,20 @@ def _label_distance(name: str, entry: str) -> int | None:
         etoks = entry.split()
         if len(etoks) != len(toks) or all(wild):
             return None
-        return sum(0 if w else _edit(t, e) for t, e, w in zip(toks, etoks, wild))
-    return _edit(name.replace(" ", ""), entry.replace(" ", ""))
+        return sum(0 if w else _edit(_jamo(t), _jamo(e)) for t, e, w in zip(toks, etoks, wild))
+    return _edit(_jamo(name.replace(" ", "")), _jamo(entry.replace(" ", "")))
 
 
 def _closest_label(name: str) -> str | None:
-    best, best_d, tie = None, None, False
-    for entry in SURVEY_LABELS:
-        d = _label_distance(name, entry)
-        if d is None:
-            continue
-        if best_d is None or d < best_d:
-            best, best_d, tie = entry, d, False
-        elif d == best_d:
-            tie = True
-    if best is None or tie:
+    """자모 거리로 가장 가까운 목록 이름. 자모의 절반까지 틀려도 되지만("직집" → 적절), 두 번째로 가까운 이름과
+    거리가 같으면(어느 쪽인지 모르면) 고치지 않는다."""
+    scored = sorted((d, entry) for entry in SURVEY_LABELS if (d := _label_distance(name, entry)) is not None)
+    if not scored:
         return None
-    limit = 1 if len(best.replace(" ", "")) <= 3 else 2
-    return best if best_d <= limit else None
+    best_d, best = scored[0]
+    if len(scored) > 1 and scored[1][0] == best_d:
+        return None
+    return best if best_d <= len(_jamo(best.replace(" ", ""))) / 2 else None
 
 
 def fix_survey_labels(names: list[str]) -> list[str | None]:

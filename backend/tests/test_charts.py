@@ -147,6 +147,8 @@ def test_survey_labels_are_fixed_only_for_survey_scales():
     from app.pipeline.charts import fix_survey_labels
 
     assert fix_survey_labels(["보동", "DE 부격절", "적절"]) == ["보통", "매우 부적절", "적절"]
+    # 두 글자 모두 자모 하나씩 틀린 것("직집")도 자모 단위로 비교해 고친다
+    assert fix_survey_labels(["직집", "보통", "부적정"]) == ["적절", "보통", "부적절"]
     # 응답 척도가 아닌 이름(지역 등)은 건드리지 않는다
     assert fix_survey_labels(["서울", "부산", "보도"]) == [None, None, None]
 
