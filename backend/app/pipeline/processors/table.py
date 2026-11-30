@@ -174,6 +174,28 @@ def drop_stray_lines(lines: list[dict], crop: np.ndarray, bbox: list[float], off
 # ---------------------------------------------------------------------
 
 
+_BULLET_PREFIX_RE = re.compile(r"^[\s·•∙●▪◦‧・]+")
+
+
+def drop_bullet_marks(lines: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    표 칸 글자 앞의 글머리 기호(·, • 등)를 뗀다. 기호만 따로 잡힌 조각은 줄에서 뺀다. 돌려주는 값: (남길 줄, 뺀 줄)
+    (실제 사례: SQLD 요약노트 3쪽 "변경 후" 표 — 칸마다 • 가 있는데 OCR 이 어떤 칸은 "·함수" 로 붙여 읽고,
+     어떤 칸은 "·" 를 따로 한 조각으로 읽었다. 따로 잡힌 "·" 가 "GROUP BY, HAVING 절" 옆에 나란히 있어서
+     칸 선으로 표를 나누는 방법(ruled_grid)이 "선 없는 열이 더 있다" 고 보고 포기했고, 표가 크게 어긋났다)
+    [규칙 2] 원래 읽은 글자는 ocr_raw_text 로 남긴다.
+    """
+    kept, dropped = [], []
+    for l in lines:
+        text = l.get("text") or ""
+        if text.strip() and not _BULLET_PREFIX_RE.sub("", text):  # 글머리 기호만 있는 조각 ("-" 같은 값은 그대로 둔다)
+            dropped.append({**l, "drop_reason": "bullet_mark"})
+            continue
+        stripped = _BULLET_PREFIX_RE.sub("", text)
+        kept.append(l if stripped == text else {**l, "text": stripped, "ocr_raw_text": l.get("ocr_raw_text") or text})
+    return kept, dropped
+
+
 def _rule_mask(crop: np.ndarray) -> np.ndarray:
     """
     칸 선일 수 있는 점: 흰 배경보다 어두운 무채색(연한 회색 선 포함) 또는 빨간 강조 테두리.
@@ -331,6 +353,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
     lines, source = read_lines(ctx, block, crop, offset)
     if source == "ocr":
         lines, dropped = drop_stray_lines(lines, crop, block["bbox"], offset)
+        lines, bullets = drop_bullet_marks(lines)
+        dropped = (dropped or []) + bullets
         if dropped:
             result["dropped_lines"] = dropped  # [규칙 2] 버린 줄도 결과 JSON 에는 남긴다 (화면·결과 파일에만 안 씀)
     lines = sort_lines(lines)

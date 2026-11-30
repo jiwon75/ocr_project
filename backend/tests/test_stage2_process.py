@@ -411,3 +411,17 @@ def test_text_layer_table_line_grid_and_row_span():
     assert [l["text"] for l in cells[(1, 3)]["_lines"]] == ["8점 미만"]
     assert [l["text"] for l in cells[(2, 3)]["_lines"]] == ["32점 미만"]
     assert cells[(1, 4)]["rowspan"] == 2 and (2, 4) not in cells
+
+
+def test_table_bullet_marks_are_removed():
+    """SQLD 요약노트 3쪽 "변경 후" 표: 따로 잡힌 "·" 조각 때문에 칸 선 표 나누기가 포기됐다. 기호 조각은 빼고 앞 기호는 뗀다."""
+    from app.pipeline.processors.table import drop_bullet_marks
+
+    lines = [{"text": "·", "confidence": 0.36, "box": [261, 228, 282, 242]},
+             {"text": "GROUP BY, HAVING 절", "confidence": 0.94, "box": [270, 221, 502, 251]},
+             {"text": "·함수", "confidence": 0.87, "box": [251, 148, 329, 188]},
+             {"text": "• GROUP BY", "confidence": 0.9, "box": [0, 0, 1, 1]},
+             {"text": "-", "confidence": 0.9, "box": [0, 0, 1, 1]}]
+    kept, dropped = drop_bullet_marks(lines)
+    assert [l["text"] for l in kept] == ["GROUP BY, HAVING 절", "함수", "GROUP BY", "-"]  # "-" 는 값일 수 있어 둔다
+    assert [l["text"] for l in dropped] == ["·"] and kept[1]["ocr_raw_text"] == "·함수"
