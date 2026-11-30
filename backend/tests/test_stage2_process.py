@@ -392,3 +392,22 @@ def test_drop_stray_lines_removes_watermark_and_padding_text():
     keep, dropped = drop_stray_lines([real, mark, above], img, [12, 12, 400, 220], (0.0, 0.0))
     assert [l["text"] for l in keep] == ["7.5"]
     assert {d["text"]: d["drop_reason"] for d in dropped} == {"Oiltop": "faint_watermark", "확인하십시오": "outside_block"}
+
+
+def test_text_layer_table_line_grid_and_row_span():
+    """SQLD 요약노트 3쪽 표: 구조 모델이 "과락기준" 열을 놓쳐 4열이 됐다. 글자 줄로 5열을 만들고, 두 행에 걸친 "90분" 은 병합 칸."""
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.table import grid_from_lines, mark_row_spans
+
+    raw = [("과목", 168, 25, 218, 61), ("문항 수", 419, 25, 501, 61), ("배점", 701, 25, 753, 61), ("과락기준", 956, 25, 1057, 61),
+           ("검정시간", 1174, 25, 1276, 61), ("데이터 모델링의 이해", 73, 81, 313, 118), ("10", 447, 81, 473, 118),
+           ("20 (문항당 2점)", 638, 81, 816, 118), ("8점 미만", 957, 81, 1056, 118), ("90분", 1198, 110, 1253, 146),
+           ("SQL 기본 및 활용", 97, 138, 289, 175), ("40", 444, 138, 475, 175), ("80 (문항당 2점)", 638, 138, 816, 175),
+           ("32점 미만", 950, 138, 1063, 175)]
+    lines = sort_lines([{"text": t, "confidence": None, "box": [a, b, c, d]} for t, a, b, c, d in raw])
+    grid = grid_from_lines(lines)
+    assert (grid["n_rows"], grid["n_cols"]) == (3, 5) and not grid["head"] and not grid["tail"]
+    cells = {(c["row"], c["col"]): c for c in mark_row_spans(grid["cells"], grid["n_rows"])}
+    assert [l["text"] for l in cells[(1, 3)]["_lines"]] == ["8점 미만"]
+    assert [l["text"] for l in cells[(2, 3)]["_lines"]] == ["32점 미만"]
+    assert cells[(1, 4)]["rowspan"] == 2 and (2, 4) not in cells

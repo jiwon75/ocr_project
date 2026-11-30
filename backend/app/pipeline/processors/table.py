@@ -343,7 +343,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
     # 디지털 PDF 에서 우리가 글자 위치로 찾은 표(uncovered_table, 선 없는 "이름 / 값" 사양표)도 글자 줄로 칸을 만든다.
     # 선이 없는 표는 구조 모델이 칸을 거의 못 나눈다
     from_lines = source == "ocr" or block.get("label") == "uncovered_table"
-    line_grid = grid_from_lines(lines) if from_lines else None
+    # 디지털 PDF 의 표도 글자 줄 표를 만들어 두고, 구조 모델이 열을 놓쳤을 때만 쓴다 (아래 missed_columns)
+    line_grid = grid_from_lines(lines) if from_lines or source == "text-layer" else None
     force_lines = source == "text-layer" and line_grid is not None
     # 칸 선이 그려진 이미지 표는 선 위치로 칸을 만든다 (가장 정확하다. 병합 칸도 선이 없는 곳으로 알 수 있다)
     ruled = ruled_grid(crop, lines) if source == "ocr" else None
@@ -358,8 +359,18 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         # 구조 모델 결과 다듬기: 엇갈린 열 합치기 → 맨 위·아래의 "글자가 한 칸뿐인 행"(제목·배너·단위 표시)을 표 밖으로
         cells, n_rows, n_cols, caption_cell = tidy_table(cells, n_rows, n_cols)
         cells, n_rows, head_extra, tail_extra = _strip_sparse_edge_rows(cells, n_rows)
+    # 디지털 PDF 표에서 구조 모델이 열 하나를 통째로 놓친 경우: 글자 줄로는 열이 더 많고 행 수는 같다.
+    # (실제 사례: SQLD 요약노트 3쪽 "과목 | 문항 수 | 배점 | 과락기준 | 검정시간" 을 4열로 읽어
+    #  "8점 미만" 이 배점 칸에 붙고 "과락기준", "32점 미만" 은 표 밖으로 나왔다)
+    missed_columns = (
+        source == "text-layer" and not from_lines and line_grid is not None and structure_ok
+        and line_grid["n_cols"] > n_cols and line_grid["n_rows"] == n_rows
+    )
+    if source == "text-layer" and not from_lines and not missed_columns:
+        line_grid = None  # 그 밖의 디지털 PDF 표는 지금처럼 구조 모델 결과를 쓴다
     use_lines = line_grid is not None and (
-        force_lines
+        missed_columns
+        or force_lines
         or not structure_ok
         or not agrees
         # 다듬은 뒤에도 열 수가 글자 줄 표와 다르면(제목·배너까지 표로 잡아 열이 늘어난 경우) 글자 줄 표를 쓴다
@@ -373,6 +384,7 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         # 구조 모델이 서로 다른 행의 글자를 한 칸에 넣었다 = 행·열을 잘못 나눴다. 글자 줄 위치로 만든 칸을 쓴다
         cells, n_rows, n_cols = line_grid["cells"], line_grid["n_rows"], line_grid["n_cols"]
         caption_lines, unassigned = line_grid["head"], line_grid["tail"]
+        cells = mark_row_spans(cells, n_rows)
         result["grid_source"] = "lines"
     elif structure_ok:
         caption_lines = (caption_cell.pop("_lines") if caption_cell is not None else []) + head_extra
@@ -547,6 +559,35 @@ def grid_from_lines(lines: list[dict]) -> dict | None:
             cells.append({"row": gr, "col": c, "rowspan": 1, "colspan": 1,
                           "box": [cols[c][0], y1, cols[c][1], y2], "_lines": per_col.get(c, [])})
     return {"cells": cells, "n_rows": len(grid_rows), "n_cols": n_cols, "head": head, "tail": tail}
+
+
+def mark_row_spans(cells: list[dict], n_rows: int) -> list[dict]:
+    """
+    글자 줄로 만든 표에서 두 행 사이 높이에 걸친 글자를 병합 칸(rowspan=2)으로 표시한다.
+    조건: 칸의 글자 가운데 높이가 그 행 다른 글자들 아래쪽보다 낮고(두 행 사이), 바로 아래 칸이 비어 있다.
+    (실제 사례: SQLD 요약노트 3쪽 "검정시간" 열의 "90분" 은 두 행에 걸친 병합 칸이다)
+    """
+    by_pos = {(c["row"], c["col"]): c for c in cells}
+
+    def band(r, skip_col):
+        ls = [l for c in cells if c["row"] == r and c["col"] != skip_col for l in c["_lines"]]
+        return (min(l["box"][1] for l in ls), max(l["box"][3] for l in ls)) if ls else None
+
+    removed = set()
+    for cell in cells:
+        r, c = cell["row"], cell["col"]
+        below = by_pos.get((r + 1, c))
+        if not cell["_lines"] or below is None or below["_lines"] or id(cell) in removed:
+            continue
+        here, nxt = band(r, c), band(r + 1, c)
+        if here is None or nxt is None:
+            continue
+        cy = sum((l["box"][1] + l["box"][3]) / 2 for l in cell["_lines"]) / len(cell["_lines"])
+        if here[1] < cy < nxt[1]:
+            cell["rowspan"] = 2
+            cell["box"] = [cell["box"][0], cell["box"][1], cell["box"][2], below["box"][3]]
+            removed.add(id(below))
+    return [c for c in cells if id(c) not in removed]
 
 
 def structure_agrees(cells: list[dict], line_grid: dict) -> bool:
