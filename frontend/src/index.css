@@ -977,3 +977,32 @@ select {
   padding: 3px 0;
   word-break: break-all;
 }
+
+/* 지우기처럼 되돌릴 수 없는 동작의 버튼 (게시판 [삭제]) */
+button.danger {
+  color: #c92a2a;
+  border-color: #ffc9c9;
+}
+button.danger:hover:not(:disabled) {
+  background: #fff5f5;
+  border-color: #c92a2a;
+}
+
+/* 게시판 선택 삭제: 건수 줄 오른쪽에 버튼, 첫 열 체크박스 */
+.board-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.board-table th.check,
+.board-table td.check {
+  width: 36px;
+  text-align: center;
+  cursor: default;
+}
+.board-table td.check input,
+.board-table th.check input {
+  cursor: pointer;
+  width: 16px;
+  height: 16px;
+}

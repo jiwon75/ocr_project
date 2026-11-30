@@ -51,6 +51,11 @@ class EditRequest(BaseModel):
     edited_text: str | None = Field(default=None, description="사용자가 고친 텍스트. null 이면 수정 취소")
 
 
+class DeleteDocumentsRequest(BaseModel):
+    # 게시판에서 체크한 문서들을 한 번에 지운다. 한 번에 너무 많이 보내지 않게 최대 100개 (한 페이지 20개 × 여러 번이면 충분)
+    doc_ids: list[str] = Field(..., min_length=1, max_length=100, description="지울 문서 ID 목록")
+
+
 class ApplyCorrectionsRequest(BaseModel):
     # 적용할 LLM 교정 제안 번호(sid) 목록. 제안 목록은 GET /api/documents/{doc_id}/assist 의 corrections.suggestions
     sids: list[int] = Field(..., min_length=1, description="적용할 제안 번호")

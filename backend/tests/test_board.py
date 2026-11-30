@@ -103,3 +103,72 @@ def test_detail_text_from_db(client, settings, tmp_path):
 def test_detail_404(client):
     assert client.get(f"/api/documents/{uuid.uuid4()}/text").status_code == 404
     assert client.get("/api/documents/not-a-uuid/text").status_code == 404
+
+
+# ---- 삭제 (게시판 상세 화면 [삭제]) ----
+
+def test_delete_removes_db_rows_and_files(client, settings, tmp_path):
+    from app.pipeline.storage import DocStorage
+
+    doc = _upload(client, samples.make_fake_page(tmp_path / "지울문서.png"))
+    _wait(client, doc["doc_id"])
+    doc_id = doc["doc_id"]
+    root = DocStorage(settings.STORAGE_DIR, doc_id).root
+    assert root.exists() and client.get(f"/api/documents/{doc_id}/text").status_code == 200
+
+    assert client.delete(f"/api/documents/{doc_id}").status_code == 204
+    assert not root.exists()                                                   # 저장 폴더 전체 삭제
+    assert client.get(f"/api/documents/{doc_id}/text").status_code == 404     # 상세 없음
+    assert doc_id not in [i["doc_id"] for i in client.get("/api/documents?size=100").json()["items"]]  # 목록에서 사라짐
+    with sqlite3.connect(settings.DB_PATH) as conn:                            # DB 세 테이블 모두 비었는지
+        assert conn.execute("SELECT COUNT(*) FROM uploaded_files WHERE doc_id = ?", (doc_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM extracted_texts e LEFT JOIN uploaded_files u ON u.id = e.file_id"
+                            " WHERE u.id IS NULL").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM text_chunks c LEFT JOIN uploaded_files u ON u.id = c.file_id"
+                            " WHERE u.id IS NULL").fetchone()[0] == 0
+    assert client.delete(f"/api/documents/{doc_id}").status_code == 404     # 두 번 지우면 404
+
+
+def test_delete_other_documents_untouched(client):
+    before = client.get("/api/documents?size=100").json()["total"]
+    assert client.delete("/api/documents/00000000-0000-0000-0000-000000000000").status_code == 404
+    assert client.delete("/api/documents/../../etc").status_code in (404, 405)   # 이상한 id 는 거절
+    assert client.get("/api/documents?size=100").json()["total"] == before
+
+
+def test_delete_refused_while_busy(client, tmp_path, monkeypatch):
+    from app.assist import jobs
+
+    doc = _upload(client, samples.make_fake_page(tmp_path / "p.png"))
+    _wait(client, doc["doc_id"])
+    monkeypatch.setattr(client.app.state.pool, "is_busy", lambda d: d == doc["doc_id"])
+    r = client.delete(f"/api/documents/{doc['doc_id']}")
+    assert r.status_code == 409 and "변환 중" in r.json()["detail"]
+    monkeypatch.setattr(client.app.state.pool, "is_busy", lambda d: False)
+    monkeypatch.setattr(jobs, "is_running", lambda d, k: k == "ocr")
+    r = client.delete(f"/api/documents/{doc['doc_id']}")
+    assert r.status_code == 409 and "AI 도우미" in r.json()["detail"]
+    assert client.get(f"/api/documents/{doc['doc_id']}/text").status_code == 200  # 거절됐으니 그대로 남음
+
+
+def test_delete_many_with_skips(client, settings, tmp_path, monkeypatch):
+    docs = [_upload(client, samples.make_fake_page(tmp_path / f"묶음{i}.png")) for i in range(3)]
+    for d in docs:
+        _wait(client, d["doc_id"])
+    ids = [d["doc_id"] for d in docs]
+    busy = ids[2]
+    monkeypatch.setattr(client.app.state.pool, "is_busy", lambda d: d == busy)   # 세 번째는 변환 중인 것처럼
+    missing = str(uuid.uuid4())
+    r = client.post("/api/documents/delete", json={"doc_ids": [ids[0], ids[1], ids[0], busy, missing, "not-a-uuid"]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] == [ids[0], ids[1]]                          # 같은 id 두 번 → 한 번만
+    assert [s["doc_id"] for s in body["skipped"]] == [busy] and "변환 중" in body["skipped"][0]["reason"]
+    assert body["not_found"] == [missing, "not-a-uuid"]
+    left = [i["doc_id"] for i in client.get("/api/documents?size=100").json()["items"]]
+    assert ids[0] not in left and ids[1] not in left and busy in left  # 건너뛴 문서는 남음
+
+
+def test_delete_many_validates_body(client):
+    assert client.post("/api/documents/delete", json={"doc_ids": []}).status_code == 422          # 빈 목록
+    assert client.post("/api/documents/delete", json={"doc_ids": ["x"] * 101}).status_code == 422  # 100개 초과

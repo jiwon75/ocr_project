@@ -177,8 +177,9 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         except Exception as e:  # 그림 속 글자는 덤이므로, OCR 이 실패해도 이미지 저장 자체는 성공으로 둔다
             ocr_error = f"{type(e).__name__}: {e}"
 
-    chart = None
-    if block.get("label") == "chart" and lines:
+    # 1단계가 인포그래픽을 그래프마다 나누면서 이미 값 표를 만들어 둔 블록 (charts.py)
+    chart = block.get("chart_table")
+    if chart is None and block.get("label") == "chart" and lines:
         chart = chart_to_table(lines, ctx.settings.OCR_CONFIDENCE_THRESHOLD)
 
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
