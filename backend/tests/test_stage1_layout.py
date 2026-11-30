@@ -216,3 +216,37 @@ def test_overmerged_text_block_detection():
     assert not _overmerged_text_block(left, lines, [left])
     inner = {"type": "title", "bbox": [150, 300, 300, 330]}
     assert _overmerged_text_block(left, lines, [left, inner])  # 다른 블록을 품고 있다
+
+
+def test_missed_text_band_is_reread():
+    """SQLD 요약노트 2쪽 머리말 "꿈꾸는 / 라이언": 블록 전체로는 윗줄만 검출됐다. 상자가 없는 잉크 띠(아랫줄)만 잘라 다시 읽는다."""
+    import numpy as np
+    from types import SimpleNamespace
+    from app.pipeline.processors.text import _ink_bands, reread_missed_bands
+
+    crop = np.full((164, 264, 3), (250, 240, 215), np.uint8)
+    for x in range(40, 220, 12):
+        crop[30:75, x:x + 5] = (60, 60, 60)   # 윗줄 글자 획 (검출됨)
+    crop[80:82, 10:250] = (190, 140, 60)      # 줄 사이 가로 선 (얇아서 무시)
+    for x in range(60, 240, 12):
+        crop[95:145, x:x + 5] = (60, 60, 60)  # 아랫줄 글자 획 (검출 안 됨)
+    upper = [{"text": "꿈꾸는", "confidence": 0.9, "box": [40, 30, 220, 75]}]
+    assert _ink_bands(crop, [(30, 75)], 10) == [(95, 145)]
+
+    class _Eng:
+        @staticmethod
+        def detect_text(img):
+            return [[10, 10, img.shape[1] - 10, img.shape[0] - 10]]
+
+        @staticmethod
+        def recognize(images, lang):
+            return [{"text": "라이언", "confidence": 0.95, "lang": "ko", "candidates": None} for _ in images]
+
+    ctx = SimpleNamespace(engines=_Eng(), language="auto", settings=SimpleNamespace(OCR_CONFIDENCE_THRESHOLD=0.8))
+    got = reread_missed_bands(ctx, crop, upper, (12, 152))
+    assert [l["text"] for l in got] == ["라이언"] and got[0]["reread"] == "missed_band"
+    assert 80 <= got[0]["box"][1] < got[0]["box"][3] <= 160  # 원래 crop 좌표로 돌아온다
+    assert reread_missed_bands(ctx, crop, upper, (12, 90)) == []  # 블록 밖(자를 때 둔 여백)의 띠는 읽지 않는다
+    filled = crop.copy()
+    filled[95:145, 20:250] = (60, 60, 60)  # 색칠된 상자 = 글자 아님
+    assert _ink_bands(filled, [(30, 75)], 10) == []
