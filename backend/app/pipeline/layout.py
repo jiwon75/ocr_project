@@ -13,6 +13,8 @@
 """
 from pathlib import Path
 
+import re
+
 import numpy as np
 from PIL import Image
 
@@ -143,10 +145,26 @@ def _table_from_boxes(boxes: list[list[float]], min_rows: int = 3, min_cols: int
     if grid is None or grid["n_rows"] < min_rows or grid["n_cols"] < min_cols:
         return None
     inner = [l["box"] for c in grid["cells"] for l in c["_lines"]]
+    # 표는 촘촘하다: 칸이 절반 이상 차 있고, 행 사이가 글자 높이의 3배를 넘게 벌어지지 않는다.
+    # (실제 사례: 쇼핑앱 캡처에서 위쪽 아이콘·탭 줄과 화면 아래 버튼 글자가 "행·열로 놓인 글자" 로 보여
+    #  페이지 거의 전체가 표 하나가 됐고, 아래 "1만원쿠폰" 이 위 탭 칸에 들어갔다)
+    filled = sum(1 for c in grid["cells"] if c["_lines"])
+    if filled * 2 < grid["n_rows"] * grid["n_cols"]:
+        return None
+    bands: dict[int, list[float]] = {}
+    for c in grid["cells"]:
+        for l in c["_lines"]:
+            y = bands.setdefault(c["row"], [l["box"][1], l["box"][3]])
+            y[0], y[1] = min(y[0], l["box"][1]), max(y[1], l["box"][3])
+    ys = [bands[r] for r in sorted(bands)]
+    line_h = sorted(b[3] - b[1] for b in inner)[len(inner) // 2]
+    if any(b[0] - a[1] > 3 * line_h for a, b in zip(ys, ys[1:])):
+        return None
     return [min(b[0] for b in inner), min(b[1] for b in inner), max(b[2] for b in inner), max(b[3] for b in inner)]
 
 
-def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float | None = None) -> list[list[float]]:
+def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float | None = None,
+                 hgap_ratio: float = 2.0) -> list[list[float]]:
     """
     글자 줄 상자들을 문단 상자로 묶는다.
       1) 같은 높이에서 가로로 가까운(글자 높이 2배 이내) 상자끼리 한 줄로
@@ -160,7 +178,7 @@ def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float
         h = b[3] - b[1]
         for g in groups:
             same_line = min(b[3], g[3]) - max(b[1], g[1]) > 0.5 * min(h, g[3] - g[1])
-            near = b[0] - g[2] < 2 * h and g[0] - b[2] < 2 * h
+            near = b[0] - g[2] < hgap_ratio * h and g[0] - b[2] < hgap_ratio * h
             if same_line and near:
                 g[:] = [min(g[0], b[0]), min(g[1], b[1]), max(g[2], b[2]), max(g[3], b[3])]
                 break
@@ -187,6 +205,79 @@ def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float
     return groups
 
 
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list[list[float]]:
+    """
+    글자 검출기가 아이콘(뒤로가기 화살표·집·돋보기 모양 등)을 글자로 잡은 상자를 뺀다.
+    (실제 사례: 쇼핑앱 캡처의 "<"·홈·검색 아이콘이 "<", "A", "Q" 로 읽혀 블록이 됐다)
+    짧은 상자만 읽어 본다. 아이콘으로 보는 경우:
+      - 기호만 읽힘("<", "#", ">")
+      - 숫자 1~2 글자인데 한국어 모델이 거의 못 읽음(하트 아이콘 "0")
+      - 한글·숫자 없이 1~2 글자로 읽혔고, 한국어 모델이 거의 못 읽었거나(신뢰도 0.6 미만)
+        상자가 글자 수에 비해 넓다(글자 하나 폭이 높이의 0.8배 이상 — 돋보기 "Q", 집 "A" 처럼 아이콘은 꽉 찬 정사각형)
+        "OK" 처럼 진짜 짧은 영문은 한국어 모델도 읽고 상자가 좁아 남는다
+    두 모델 결과(candidates)가 없으면(언어를 하나만 쓰는 경우) 아무것도 빼지 않는다.
+    """
+    h, w = page_rgb.shape[:2]
+    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1])]
+    if not short or not hasattr(engines, "recognize"):
+        return boxes
+    crops = [page_rgb[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for b in short]
+    keep = [(c.size > 0) for c in crops]
+    recs = engines.recognize([c for c, k in zip(crops, keep) if k], "auto")
+    icons = set()
+    it = iter(recs)
+    for b, k in zip(short, keep):
+        if not k:
+            continue
+        r = next(it)
+        cands = r.get("candidates") or {}
+        text = re.sub(r"\s", "", r.get("text") or "")
+        if "ko" not in cands or not text or len(text) > 2 or _HANGUL_RE.search(text):
+            continue
+        unsure = cands["ko"].get("confidence", 0) < 0.6
+        if re.search(r"[0-9]", text):
+            # 숫자는 한국어 모델도 잘 읽는다. 한국어 모델이 거의 못 읽은 숫자만 아이콘이다 (하트 아이콘이 "0" 으로 읽혔다)
+            if unsure:
+                icons.add(id(b))
+            continue
+        symbols_only = not re.search(r"[A-Za-z]", text)
+        square = (b[2] - b[0]) >= 0.8 * len(text) * (b[3] - b[1])
+        if symbols_only or unsure or square:
+            icons.add(id(b))
+    return [b for b in boxes if id(b) not in icons]
+
+
+def _trim_icons(engines, page_rgb: np.ndarray, g: list[float]) -> list[float] | None:
+    """
+    글 묶음 상자를 다시 잘라 글자를 찾아, 글자 옆에 붙은 아이콘을 상자에서 뺀다. 아이콘뿐이면 None.
+    페이지 전체에서 찾을 때는 글자와 바로 옆 아이콘이 한 상자로 잡히기도 한다
+    (실제 사례: 쇼핑앱 캡처 "무료배송 🚚" 배지 — 트럭 아이콘까지 한 블록이 됐다. 잘라서 다시 찾으면 "무료배송" 과 트럭("tb")이 나뉜다)
+    다시 찾은 글자가 없으면 묶음을 그대로 둔다.
+    """
+    if not hasattr(engines, "recognize"):
+        return g
+    h, w = page_rgb.shape[:2]
+    pad = 4
+    x0, y0 = max(0, int(g[0]) - pad), max(0, int(g[1]) - pad)
+    x1, y1 = min(w, int(round(g[2])) + pad), min(h, int(round(g[3])) + pad)
+    crop = page_rgb[y0:y1, x0:x1]
+    if crop.size == 0:
+        return g
+    boxes = [[b[0] + x0, b[1] + y0, b[2] + x0, b[3] + y0] for b in engines.detect_text(crop)]
+    if not boxes:
+        return g
+    kept = _drop_icons(engines, page_rgb, boxes)
+    if len(kept) == len(boxes):
+        return g
+    if not kept:
+        return None
+    return [max(g[0], min(b[0] for b in kept)), max(g[1], min(b[1] for b in kept)),
+            min(g[2], max(b[2] for b in kept)), min(g[3], max(b[3] for b in kept))]
+
+
 def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], source: str, min_height_ratio: float = 0.0) -> list[dict]:
     """
     레이아웃 모델이 놓친 글자를 찾는다. (실제 사례: 영상 캡처 아래쪽 자막을 아무 블록으로도 잡지 않아 결과에서 통째로 빠졌다)
@@ -205,6 +296,8 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         return _mostly_inside(b, blk["bbox"]) if blk["type"] == "table" else _inside(b, blk["bbox"])
 
     loose = [b for b in engines.detect_text(page_rgb) if not any(covered(b, blk) for blk in blocks)]
+    if page_rgb is not None:
+        loose = _drop_icons(engines, page_rgb, loose)
     found = []
     table_box = _table_from_boxes(loose)
     if table_box is not None:
@@ -215,11 +308,15 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
     # 줄마다 먼저 버리면 큰 글자 바로 위·아래의 조금 작은 줄까지 사라진다
     # (실제 사례: SQLD 요약노트 1쪽 "꿈꾸는 / 라이언" 에서 높이 55px 인 "꿈꾸는" 줄이 기준 65px 에 걸려 "라이언" 만 남았다)
     if min_height_ratio and page_rgb is not None:
-        min_h = page_rgb.shape[0] * min_height_ratio
+        # 기준은 페이지의 짧은 변. 세로로 긴 휴대폰 화면 캡처에서 높이를 기준으로 하면 탭 이름("리뷰 145", "사이즈")까지
+        # 작은 글자로 버려졌다 (실제 사례: 1206×2622 쇼핑앱 캡처). 가로로 긴 영상 화면은 예전과 같다(짧은 변 = 높이)
+        min_h = min(page_rgb.shape[:2]) * min_height_ratio
         tall = [b for b in loose if b[3] - b[1] >= min_h]
-        groups = [g for g in _group_boxes(loose, 0.6) if any(_inside(b, g) for b in tall)]
+        groups = [g for g in _group_boxes(loose, 0.6, hgap_ratio=1.0) if any(_inside(b, g) for b in tall)]
     else:
-        groups = _group_boxes(loose, 0.6)
+        groups = _group_boxes(loose, 0.6, hgap_ratio=1.0)
+    if page_rgb is not None:
+        groups = [t for g in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}
