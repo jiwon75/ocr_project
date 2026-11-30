@@ -67,8 +67,9 @@ def test_phone_capture_keeps_tab_names_and_drops_icons():
     from app.pipeline.layout import uncovered_text_blocks
 
     boxes = {"리뷰 145": [380, 360, 525, 405], "사이즈": [700, 360, 805, 405], "문의": [1020, 360, 1090, 405],
-             "AQ": [808, 216, 1012, 295], "OK": [500, 1200, 560, 1250]}
-    reads = {"AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.55, 0.99)}
+             "AQ": [808, 216, 1012, 295], "OK": [500, 1200, 560, 1250],
+             "<": [57, 227, 110, 295], "Q": [957, 236, 1025, 288]}
+    reads = {"AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.65, 0.99), "<": ("<", 0.99, 0.99), "Q": ("Q", 0.99, 0.99)}
 
     class _Eng:
         def detect_text(self, page):
@@ -86,9 +87,20 @@ def test_phone_capture_keeps_tab_names_and_drops_icons():
 
     found = uncovered_text_blocks(_Eng(), np.zeros((2622, 1206, 3), np.uint8), [], "ocr", 0.03)
     bboxes = [b["bbox"] for b in found]
-    assert boxes["AQ"] not in bboxes  # 아이콘은 빠진다
+    for name in ("AQ", "<", "Q"):  # 아이콘은 빠진다
+        assert boxes[name] not in bboxes, name
     for name in ("리뷰 145", "사이즈", "문의", "OK"):
         assert boxes[name] in bboxes, name
+
+
+def test_scattered_boxes_far_apart_are_not_a_table():
+    """화면 위 아이콘·탭 줄과 화면 아래 버튼 글자가 열을 맞춘 것처럼 보여도, 행 사이가 멀면 표가 아니다."""
+    from app.pipeline.layout import _table_from_boxes
+
+    boxes = [[57, 227, 110, 295], [400, 234, 470, 302], [700, 236, 770, 288], [1000, 236, 1070, 290],
+             [60, 361, 200, 420], [380, 356, 520, 426], [690, 357, 800, 430], [1000, 357, 1100, 430],
+             [60, 1800, 180, 1840], [700, 1800, 820, 1840], [60, 2400, 180, 2440], [380, 2400, 520, 2440]]
+    assert _table_from_boxes(boxes) is None
 
 
 def _b(name, x1, y1, x2, y2):

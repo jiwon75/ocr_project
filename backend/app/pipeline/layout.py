@@ -145,6 +145,21 @@ def _table_from_boxes(boxes: list[list[float]], min_rows: int = 3, min_cols: int
     if grid is None or grid["n_rows"] < min_rows or grid["n_cols"] < min_cols:
         return None
     inner = [l["box"] for c in grid["cells"] for l in c["_lines"]]
+    # 표는 촘촘하다: 칸이 절반 이상 차 있고, 행 사이가 글자 높이의 3배를 넘게 벌어지지 않는다.
+    # (실제 사례: 쇼핑앱 캡처에서 위쪽 아이콘·탭 줄과 화면 아래 버튼 글자가 "행·열로 놓인 글자" 로 보여
+    #  페이지 거의 전체가 표 하나가 됐고, 아래 "1만원쿠폰" 이 위 탭 칸에 들어갔다)
+    filled = sum(1 for c in grid["cells"] if c["_lines"])
+    if filled * 2 < grid["n_rows"] * grid["n_cols"]:
+        return None
+    bands: dict[int, list[float]] = {}
+    for c in grid["cells"]:
+        for l in c["_lines"]:
+            y = bands.setdefault(c["row"], [l["box"][1], l["box"][3]])
+            y[0], y[1] = min(y[0], l["box"][1]), max(y[1], l["box"][3])
+    ys = [bands[r] for r in sorted(bands)]
+    line_h = sorted(b[3] - b[1] for b in inner)[len(inner) // 2]
+    if any(b[0] - a[1] > 3 * line_h for a, b in zip(ys, ys[1:])):
+        return None
     return [min(b[0] for b in inner), min(b[1] for b in inner), max(b[2] for b in inner), max(b[3] for b in inner)]
 
 
@@ -194,12 +209,13 @@ _HANGUL_OR_DIGIT_RE = re.compile(r"[가-힣0-9]")
 
 def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list[list[float]]:
     """
-    글자 검출기가 아이콘(집·돋보기 모양 등)을 글자로 잡은 상자를 뺀다.
-    (실제 사례: 쇼핑앱 캡처의 홈·검색 아이콘이 "AQ" 로 읽혀 글 블록이 됐다)
-    짧은 상자만 읽어 본다. 아이콘으로 보는 조건(모두 만족):
-      - 한글·숫자 없이 1~2 글자로 읽힘
-      - 한국어 모델은 거의 못 읽음(신뢰도 0.6 미만) — 한국어 문서 속 진짜 글자는 한국어 모델도 읽는다
-      - 상자 폭이 글자 수에 비해 넓음(글자 하나가 정사각형보다 넓다) — "OK" 같은 진짜 짧은 글자는 좁다
+    글자 검출기가 아이콘(뒤로가기 화살표·집·돋보기 모양 등)을 글자로 잡은 상자를 뺀다.
+    (실제 사례: 쇼핑앱 캡처의 "<"·홈·검색 아이콘이 "<", "A", "Q" 로 읽혀 블록이 됐다)
+    짧은 상자만 읽어 본다. 아이콘으로 보는 경우:
+      - 기호만 읽힘("<", "#", ">")
+      - 한글·숫자 없이 1~2 글자로 읽혔고, 한국어 모델이 거의 못 읽었거나(신뢰도 0.6 미만)
+        상자가 글자 수에 비해 넓다(글자 하나 폭이 높이의 0.8배 이상 — 돋보기 "Q", 집 "A" 처럼 아이콘은 꽉 찬 정사각형)
+        "OK" 처럼 진짜 짧은 영문은 한국어 모델도 읽고 상자가 좁아 남는다
     두 모델 결과(candidates)가 없으면(언어를 하나만 쓰는 경우) 아무것도 빼지 않는다.
     """
     h, w = page_rgb.shape[:2]
@@ -217,10 +233,12 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
         r = next(it)
         cands = r.get("candidates") or {}
         text = re.sub(r"\s", "", r.get("text") or "")
-        if ("ko" not in cands or not text or len(text) > 2 or _HANGUL_OR_DIGIT_RE.search(text)
-                or cands["ko"].get("confidence", 0) >= 0.6):
+        if "ko" not in cands or not text or len(text) > 2 or _HANGUL_OR_DIGIT_RE.search(text):
             continue
-        if (b[2] - b[0]) >= len(text) * (b[3] - b[1]):
+        symbols_only = not re.search(r"[A-Za-z]", text)
+        unsure = cands["ko"].get("confidence", 0) < 0.6
+        square = (b[2] - b[0]) >= 0.8 * len(text) * (b[3] - b[1])
+        if symbols_only or unsure or square:
             icons.add(id(b))
     return [b for b in boxes if id(b) not in icons]
 
