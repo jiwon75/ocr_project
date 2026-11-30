@@ -73,6 +73,22 @@ function Detail({ docId }) {
     api.documentText(docId).then(setDoc, (err) => setError(err.message))
   }, [docId])
 
+  const [deleting, setDeleting] = useState(false)
+
+  // 완전 삭제: 원본·변환 결과가 모두 지워지고 되돌릴 수 없으므로 확인창으로 한 번 더 묻는다
+  const remove = async () => {
+    if (!window.confirm(`'${doc.file_name}' 을(를) 삭제할까요?\n원본 파일과 변환 결과가 모두 지워지고 되돌릴 수 없습니다.`)) return
+    setDeleting(true)
+    setError('')
+    try {
+      await api.deleteDocument(docId)
+      back() // 목록으로 돌아가면 목록을 새로 불러와서 지운 문서가 사라진다
+    } catch (err) {
+      setError(err.message) // 변환 중·AI 도우미 작업 중이면 서버가 이유를 알려 준다
+      setDeleting(false)
+    }
+  }
+
   const copy = async () => {
     await navigator.clipboard.writeText(doc.extracted_text)
     setNotice('복사했습니다')
@@ -92,6 +108,9 @@ function Detail({ docId }) {
             <button onClick={copy}>복사</button>
             <button className="primary" onClick={() => navigate(`/documents/${docId}`)} title="원본 이미지, 블록 수정·재시도, 다운로드">
               결과 화면에서 열기
+            </button>
+            <button className="danger" onClick={remove} disabled={deleting} title="원본 파일과 변환 결과를 모두 지웁니다 (되돌릴 수 없음)">
+              {deleting ? '삭제 중...' : '삭제'}
             </button>
           </>
         )}

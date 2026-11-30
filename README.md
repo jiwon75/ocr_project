@@ -289,6 +289,7 @@ ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.c
 - 검색 조건과 페이지는 주소에 남습니다 (예: `/board?file_name=보고서&date_from=2026-11-01&page=2`). 상세보기에서 **← 목록** 을 누르면 보던 검색 결과·페이지로 돌아옵니다.
 - **페이지**: 한 페이지에 20건, 아래 페이지 번호는 10개씩 묶어 숫자로 보여 줍니다 (`« 처음 ‹ 이전 1 2 … 10 다음 › 끝 »`). 이전/다음은 한 페이지씩 움직이고, 10페이지에서 다음을 누르면 11~20 묶음이 보입니다. 건수는 `BoardPage.jsx` 의 `PAGE_SIZE`, 번호 묶음 크기는 `PAGE_GROUP` 으로 바꿉니다.
 - 상세보기의 **결과 화면에서 열기** 는 원본 이미지·블록 수정·다운로드가 있는 결과 화면(`/documents/{doc_id}`)으로 갑니다.
+- 상세보기의 **삭제** 는 확인창을 거친 뒤 원본 파일과 변환 결과(DB 기록, `storage/{doc_id}/` 폴더)를 **모두 지웁니다. 되돌릴 수 없습니다.** 변환 중이거나 AI 도우미 작업 중인 문서는 끝난 뒤에 지울 수 있습니다.
 
 ---
 
@@ -334,6 +335,7 @@ npm run dev
 | POST | `/api/documents` | 파일 1개 + `language`(auto/ko/en) → `doc_id` (202, 처리는 백그라운드) |
 | GET | `/api/documents?file_name=&date_from=&date_to=&page=1&size=20` | 변환 결과 게시판 목록. 파일명은 부분 일치(LIKE), 날짜는 업로드일 기간(YYYY-MM-DD, 양 끝 포함) |
 | GET | `/api/documents/{doc_id}/text` | DB(extracted_texts)에 저장된 변환 텍스트 (게시판 상세보기) |
+| DELETE | `/api/documents/{doc_id}` | 문서 완전 삭제: DB 기록(uploaded_files·extracted_texts·text_chunks) + `storage/{doc_id}/` 폴더. 변환 중·AI 도우미 작업 중이면 409. 로그는 남김 |
 | GET | `/api/documents/{doc_id}/status` | `queued/analyzing/processing/merging/done/failed`, 진행률, 실패 사유 |
 | GET | `/api/documents/{doc_id}/structure` | structure.json |
 | GET | `/api/documents/{doc_id}/blocks` | 전체 블록 + 결과 (화면용) |

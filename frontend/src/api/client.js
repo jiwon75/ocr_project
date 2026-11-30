@@ -54,6 +54,8 @@ export const api = {
   },
   /** 게시판 상세보기: DB 에 저장된 변환 텍스트 */
   documentText: (docId) => request(`/documents/${docId}/text`),
+  /** 문서 완전 삭제 (DB 기록 + 저장 파일). 성공하면 204 라 본문이 없어서 raw 로 받는다 */
+  deleteDocument: (docId) => request(`/documents/${docId}`, { method: 'DELETE', raw: true }),
 
   status: (docId) => request(`/documents/${docId}/status`),
   blocks: (docId) => request(`/documents/${docId}/blocks`),

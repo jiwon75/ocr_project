@@ -944,3 +944,13 @@ select {
   padding: 3px 0;
   word-break: break-all;
 }
+
+/* 지우기처럼 되돌릴 수 없는 동작의 버튼 (게시판 [삭제]) */
+button.danger {
+  color: #c92a2a;
+  border-color: #ffc9c9;
+}
+button.danger:hover:not(:disabled) {
+  background: #fff5f5;
+  border-color: #c92a2a;
+}

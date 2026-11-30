@@ -177,6 +177,24 @@ def delete_text_chunks(db_path: Path, file_id: int) -> None:
         conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
 
 
+def delete_document(db_path: Path, doc_id: str) -> bool:
+    """
+    문서 하나의 DB 기록을 모두 지운다 (게시판 [삭제]). 지운 것이 있으면 True.
+    테이블끼리 연결(FOREIGN KEY)은 있지만 "부모를 지우면 자식도 같이 지우기(ON DELETE CASCADE)"가 없어서
+    자식 테이블(text_chunks → extracted_texts)부터 부모(uploaded_files) 순서로 한 트랜잭션 안에서 지운다.
+    (중간에 실패하면 모두 취소되어 일부만 지워진 상태가 남지 않는다)
+    """
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT id FROM uploaded_files WHERE doc_id = ?", (doc_id,)).fetchone()
+        if row is None:
+            return False
+        file_id = row["id"]
+        conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM extracted_texts WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM uploaded_files WHERE id = ?", (file_id,))
+        return True
+
+
 def get_text_chunks(db_path: Path, file_id: int) -> list[dict]:
     """file_id 의 청크 목록 (chunk_index 순). block_ids 는 다시 리스트로 바꿔 돌려준다."""
     with connect(db_path) as conn:
