@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     TABLE_STRUCTURE_THRESHOLD: float = 0.5  # 표 구조 인식 점수가 이보다 낮으면 표 블록 실패
     # 표 칸의 신뢰도가 기준 미달일 때 [추출 실패: ...] 대신 읽은 글자 뒤에 (?) 를 붙여 보여 줄지 (예: "짧뽕 (?)")
     TABLE_SHOW_UNCERTAIN_TEXT: bool = True
+    # 표 칸의 "추출 실패"(또는 (?) 표시) 기준. 표 칸은 글자가 짧고 머리칸에 꾸밈 글꼴이 많아 점수가 낮게 나온다
+    # (실제 사례: 머리칸 "피. 잉크. 우유" 가 0.71 로 기준 0.8 에 걸려 "(?)" 가 붙었다). 다른 블록은 OCR_CONFIDENCE_THRESHOLD 를 쓴다
+    TABLE_CELL_CONFIDENCE_THRESHOLD: float = 0.7
     # 레이아웃 모델이 나란히 놓인 그림 여러 개(예: 마름모 택 3개)를 그림 블록 하나로 묶었을 때 그림마다 블록으로 나눈다.
     # 디지털 PDF 는 PDF 에 들어 있는 그림 파일 위치로, 그 밖에는 그림 사이의 세로 빈 띠(이 픽셀 폭 이상)로 나눈다. 0 이면 나누지 않는다
     IMAGE_SPLIT_MIN_GAP_PX: int = 8

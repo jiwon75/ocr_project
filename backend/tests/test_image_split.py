@@ -82,3 +82,16 @@ def test_image_noise_fragments_are_dropped():
     # 차트는 막대 값 "1", "4" 같은 한 글자가 진짜 글자이므로 길이 기준을 쓰지 않는다
     kept, _ = filter_noise_lines(lines, 2, 0.8, keep_short=True)
     assert [l["text"] for l in kept] == ["1", "S", "8", "NIKE STORM-FIT SWIFT"]
+
+
+def test_stray_stroke_after_hangul_is_removed():
+    """표 머리칸 "피. 잉크. 우유" 가 "피I. 잉크.우유" 로 읽혔다: 한글 바로 뒤 세로 막대(I) 한 글자는 지운다."""
+    from app.pipeline.processors.common import clean_line, clean_stray_strokes
+
+    assert clean_stray_strokes("피I. 잉크.우유") == "피. 잉크.우유"
+    assert clean_stray_strokes("우유l") == "우유"
+    # 영문 낱말·한글 뒤 다른 영문은 그대로
+    for text in ("IT 기기", "Wi-Fi 연결", "삼성IT", "버전 I.", "LG I 시리즈", "AI. 시대"):
+        assert clean_stray_strokes(text) == text
+    line = clean_line({"text": "피I. 잉크.우유", "confidence": 0.71})
+    assert line["text"] == "피. 잉크.우유" and line["ocr_raw_text"] == "피I. 잉크.우유"

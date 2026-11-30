@@ -10,6 +10,7 @@
 text 블록도, 표의 셀도, 이미지 속 글자도 "잘라서 → 줄 찾고 → 인식하고 → 판정"하는 과정은 같다.
 같은 코드를 세 곳에 복사하면 한 곳만 고치고 나머지를 빠뜨리기 쉬워서 여기 한 번만 쓴다.
 """
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -116,8 +117,30 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
         images.append(crop[y1:y2, x1:x2])
         kept.append([x1, y1, x2, y2])
     recs = ctx.engines.recognize(images, ctx.language)
-    lines = [{**rec, "box": box} for rec, box in zip(recs, kept)]
+    lines = [clean_line({**rec, "box": box}) for rec, box in zip(recs, kept)]
     return sort_lines(drop_duplicate_lines(lines))
+
+
+# 한글 글자 바로 뒤에 붙은 세로 막대 모양 영문 한 글자(I, l, |) — 뒤에 공백·문장부호·끝이 올 때만
+_STRAY_STROKE_RE = re.compile(r"(?<=[\uac00-\ud7a3])[Il|](?=[\s.,·:;!?)\]]|$)")
+
+
+def clean_stray_strokes(text: str) -> str:
+    """
+    한글 바로 뒤에 붙은 세로 막대(I, l, |) 한 글자를 지운다.
+    (실제 사례: 표 머리칸 "피. 잉크. 우유" 의 꾸밈 글꼴 "피" 오른쪽 획이 한 번 더 읽혀 "피I. 잉크.우유" 가 됐다)
+    한국어 낱말 바로 뒤에 영문 대문자 I 하나가 붙고 곧바로 문장부호가 오는 경우는 실제 글에서 거의 없어서
+    잘못 읽은 획으로 본다. "IT", "Wi-Fi" 처럼 영문 낱말 안의 I 는 앞이 한글이 아니므로 건드리지 않는다.
+    """
+    return _STRAY_STROKE_RE.sub("", text or "")
+
+
+def clean_line(line: dict) -> dict:
+    """OCR 줄의 글자를 다듬는다. 바뀌었으면 [규칙 2] 원래 읽은 글자를 ocr_raw_text 로 남긴다."""
+    cleaned = clean_stray_strokes(line.get("text") or "")
+    if cleaned != line.get("text"):
+        line = {**line, "text": cleaned, "ocr_raw_text": line.get("text")}
+    return line
 
 
 def drop_duplicate_lines(lines: list[dict]) -> list[dict]:

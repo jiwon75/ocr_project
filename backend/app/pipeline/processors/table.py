@@ -22,6 +22,7 @@ from app.pipeline.processors.common import (
     ProcessContext,
     aggregate_confidence,
     base_result,
+    clean_line,
     crop_block,
     join_lines,
     judge_text,
@@ -401,6 +402,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
             result.update(lines=lines, raw_text=join_lines(lines))
 
     agg = ctx.settings.OCR_CONFIDENCE_AGG
+    # 표 칸은 글자가 짧고 머리칸에 꾸밈 글꼴이 많아 점수가 낮게 나온다. 그래서 칸 판정 기준만 따로 둔다
+    cell_threshold = ctx.settings.TABLE_CELL_CONFIDENCE_THRESHOLD
     failed_cells = 0
     for cell in cells:
         cell_lines = sort_lines(cell.pop("_lines"))
@@ -411,7 +414,7 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         if not cell_lines:
             cell.update(text="", status="empty")  # 원래 비어 있는 칸. 실패가 아니다
             continue
-        ok, reason = judge_text(text, confidence, threshold)
+        ok, reason = judge_text(text, confidence, cell_threshold)
         cell.update(text=text if ok else None, status="done" if ok else "failed", failure_reason=reason)
         if not ok and reason == "low_confidence" and ctx.settings.TABLE_SHOW_UNCERTAIN_TEXT:
             # 표 칸은 [추출 실패] 대신 읽은 글자에 (?) 를 붙여 보여 준다. 칸이 비면 표를 읽기 어렵기 때문.
@@ -776,6 +779,7 @@ def reread_empty_cells(ctx: ProcessContext, crop, cells: list[dict], threshold: 
 
     best: dict[int, tuple[dict, dict, list]] = {}  # id(cell) → (cell, 가장 점수 높은 결과, 상자)
     for (cell, box), rec in zip(targets, ctx.engines.recognize(images, ctx.language)):
+        rec = clean_line(rec)
         if not _MEANINGFUL_RE.search(rec["text"] or ""):
             continue
         prev = best.get(id(cell))
