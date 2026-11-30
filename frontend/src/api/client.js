@@ -73,12 +73,19 @@ export const api = {
     return request(`/documents/${docId}/result?${q}`, { blob: true })
   },
 
+  /** 추출 텍스트를 검색·RAG 용으로 나눈 청크 목록 (backend/app/pipeline/chunking.py, DB text_chunks) */
+  chunks: (docId) => request(`/documents/${docId}/chunks`),
+
   // ---- LLM 도우미 (Ollama) — 선택 기능. 꺼져 있으면 assistStatus 의 message 에 이유가 온다 ----
   assistStatus: () => request('/assist/status'),
+  /** 지금 서버가 쓰는 OCR·LLM 모델 이름 (.env 와 기본값이 합쳐진 실제 값) */
+  models: () => request('/models'),
   assist: (docId) => request(`/documents/${docId}/assist`),
   startAssist: (docId, kind) => request(`/documents/${docId}/assist/${kind}`, { method: 'POST' }),
   applyCorrections: (docId, sids) =>
     request(`/documents/${docId}/assist/corrections/apply`, { method: 'POST', body: JSON.stringify({ sids }) }),
+  applyOcr: (docId, blockIds) =>
+    request(`/documents/${docId}/assist/ocr/apply`, { method: 'POST', body: JSON.stringify({ block_ids: blockIds }) }),
 
   pageImageUrl: (docId, page) => `${API_URL}/documents/${docId}/pages/${page}/image`,
 }

@@ -54,3 +54,8 @@ class EditRequest(BaseModel):
 class ApplyCorrectionsRequest(BaseModel):
     # 적용할 LLM 교정 제안 번호(sid) 목록. 제안 목록은 GET /api/documents/{doc_id}/assist 의 corrections.suggestions
     sids: list[int] = Field(..., min_length=1, description="적용할 제안 번호")
+
+
+class ApplyOcrRequest(BaseModel):
+    # 선택한 AI OCR 블록 ID 목록. AI 후보는 원래 OCR 결과와 별도로 저장된다.
+    block_ids: list[str] = Field(..., min_length=1, description="AI OCR 결과를 적용할 블록 ID")

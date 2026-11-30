@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend 폴더의 절대 경로.
@@ -56,7 +56,11 @@ class Settings(BaseSettings):
     # ---- OCR 판정 기준 ----
     # confidence(신뢰도): OCR 모델이 "이 글자가 맞을 확률"을 0~1 사이로 스스로 매긴 점수
     OCR_CONFIDENCE_THRESHOLD: float = 0.8  # [규칙 2] 이 값보다 낮으면 "추출 실패"
-    OCR_CONFIDENCE_AGG: Literal["mean", "min"] = "mean"  # 블록 안 여러 줄의 점수를 합치는 방법 (평균/최솟값)
+    # 블록 안 여러 줄의 점수를 합치는 방법 (평균/최솟값).
+    # [저사양 PC 추천 구성 실험, 2026-11-30] mean → min. 비교 문서 151블록에서 mean 으로는 0.8 미만이 0개였다
+    # (오타 12개쯤 있는 01 문서도 모두 0.8 이상). 가장 낮은 줄 점수를 쓰면 오타 있는 블록을 더 잘 잡는지 실험한다.
+    # 실패(추출 실패) 블록이 늘 수 있으니 결과를 보고 되돌릴지 정한다
+    OCR_CONFIDENCE_AGG: Literal["mean", "min"] = "min"
     TABLE_STRUCTURE_THRESHOLD: float = 0.5  # 표 구조 인식 점수가 이보다 낮으면 표 블록 실패
     # 표 칸의 신뢰도가 기준 미달일 때 [추출 실패: ...] 대신 읽은 글자 뒤에 (?) 를 붙여 보여 줄지 (예: "짧뽕 (?)")
     TABLE_SHOW_UNCERTAIN_TEXT: bool = True
@@ -85,7 +89,11 @@ class Settings(BaseSettings):
     # ---- 모델 ----
     LAYOUT_MODEL: str = "PP-DocLayout_plus-L"
     LAYOUT_THRESHOLD: float = 0.5  # 레이아웃 검출 점수가 이보다 낮은 블록은 버린다
-    TEXT_DET_MODEL: str = "PP-OCRv5_mobile_det"
+    # [저사양 PC 추천 구성 실험, 2026-11-30] PP-OCRv5_mobile_det(4.8MB) → PP-OCRv6_tiny_det(1.9MB).
+    # 기준 PC: i5-6500 / GTX 750(사용 불가) / RAM 16GB, 파일당 30초 제한 → 지금보다 무겁지 않은 모델 중에서 고름.
+    # 공식 정확도 표에서 v5 mobile 보다 높다(평균 72.1 → 73.8). 비교 문서로는 아직 측정 전.
+    # (맥 측정: v6 medium 이 스캔 CER 14.28% → 12.47% 로 가장 좋았지만 59MB 로 무겁고 맥에서도 최대 28.5초)
+    TEXT_DET_MODEL: str = "PP-OCRv6_tiny_det"
     # 글자 검출 상자 설정. 기본값(0.6 / 1.5)은 반투명 배경 위 한 자리 숫자("1", "4")를 놓치거나
     # "6" 의 윗부분을 잘라 "b" 로 읽히게 했다. 낮은 box_thresh 로 흐린 글자도 잡고, unclip 을 키워 상자에 여유를 준다
     TEXT_DET_BOX_THRESH: float = 0.3
@@ -100,12 +108,41 @@ class Settings(BaseSettings):
     # 레이아웃 모델이 머리말·꼬리말·쪽번호로 잡은 블록(이미지·PDF)을 .txt/.md 결과에서 뺄지. 화면에는 그대로 보인다
     MERGE_SKIP_PAGE_FURNITURE: bool = True
 
+    # ---- 청킹 (추출 텍스트를 검색·RAG 용 조각으로 나눠 저장) — app/pipeline/chunking.py ----
+    # 청크 하나의 최대 글자 수. 너무 작으면 문맥이 끊기고, 너무 크면 한 청크에 여러 주제가 섞여 검색이 부정확해진다
+    CHUNK_SIZE_CHARS: int = 1000
+    # 앞 청크 끝부분을 다음 청크 앞에 겹쳐 넣는 글자 수 (보통 크기의 10~20%). 0 이면 겹치지 않는다. CHUNK_SIZE_CHARS 보다 작아야 한다
+    CHUNK_OVERLAP_CHARS: int = 150
+
     # ---- LLM 도우미 (Ollama: 내 PC 에서 돌리는 LLM 서버) — 요약·오타 교정 제안 ----
     # 꺼 두거나 Ollama 가 안 켜져 있어도 OCR 은 그대로 동작한다. 화면의 요약/교정 버튼만 쓸 수 없다고 안내된다
     LLM_ENABLED: bool = True
     OLLAMA_URL: str = "http://localhost:11434"
-    # 이 PC(RTX 2060 6GB)에서 시험해 본 모델 중 한국어 품질·속도가 가장 나았던 것. 다른 모델은 `ollama list` 로 확인
-    OLLAMA_MODEL: str = "gemma4:e4b"
+    # [저사양 PC 추천 구성 실험, 2026-11-30] gemma4:e4b(6.6GB) → gemma4:e2b(4.6GB).
+    # 저사양 PC(GPU 사용 불가)에서는 CPU 로 돌아 느리므로 같은 계열의 작은 모델로 바꿔 본다.
+    # AI OCR(블록 이미지 다시 읽기)을 쓰려면 이미지(vision) 지원 모델이어야 한다 → gemma 계열 유지.
+    # 아직 측정 전. 느리거나 품질이 부족하면 gemma3:4b(3.4GB) 또는 원래 값 gemma4:e4b 로 바꿔 비교
+    # (이전 메모: RTX 2060 6GB PC 에서는 gemma4:e4b 가 한국어 품질·속도가 가장 나았음)
+    # 맥에서는 Ollama 기본 gemma4 가 JSON 모드를 지원하지 않아 교정이 실패한다 → 맥은 .env 에 GGUF 버전을 적는다
+    # (예: hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M)
+    OLLAMA_MODEL: str = "gemma4:e2b"
+    # AI OCR(블록 이미지 다시 읽기)에만 쓸 비전 모델. 비워 두면 OLLAMA_MODEL 을 같이 쓴다 (지금까지와 같은 동작).
+    # 요약·교정은 글 잘 쓰는 모델(OLLAMA_MODEL), 이미지 읽기는 이미지 전용으로 학습된 모델(예: qwen3-vl:4b)로 나눠 보기 위한 설정.
+    # 저사양 PC 에서는 두 모델을 번갈아 쓸 때마다 메모리에 다시 올리느라 1~3분 걸릴 수 있다
+    OLLAMA_VISION_MODEL: str = ""
+    # AI OCR 에서 디지털 PDF 텍스트 레이어 블록(source=text-layer)을 빼고 보낼지.
+    # 이 블록은 PDF 안의 글자를 그대로 꺼낸 것이라 이미 정확하다. 비교 문서 측정(2026-11-29)에서
+    # AI 가 다시 읽으면 디지털 PDF 오류율이 0% → 0.6~1% 로 오히려 늘었고, 블록마다 약 4초씩 시간만 든다.
+    # 디지털 PDF 안의 그림 블록은 원래 OCR 로 읽으므로 계속 보낸다. 요약은 화면의 최종 글자를 읽으므로 영향 없음
+    AI_OCR_SKIP_TEXT_LAYER: bool = True
+    # AI OCR 로 보내는 블록 이미지의 긴 변 최대 픽셀. 더 크면 비율을 유지해 줄여서 보낸다.
+    # qwen 계열 비전 모델은 이미지가 클수록 토큰을 많이 쓴다 (대략 28×28 픽셀당 1토큰).
+    # 사진 전체 같은 큰 블록은 이미지 하나만으로 수천 토큰이 되어 "exceeds the available context size" 오류가 났다
+    # (2026-11-30, qwen3-vl:4b). gemma 는 이미지 크기와 상관없이 토큰 수가 거의 같아 영향이 작다. 0 이면 줄이지 않음
+    AI_OCR_MAX_IMAGE_SIDE: int = 1600
+    # AI OCR 요청 하나가 쓸 수 있는 최대 토큰 수(컨텍스트). Ollama 기본값은 4096 이라 큰 이미지 + 긴 답이 넘칠 수 있다.
+    # 늘리면 메모리를 조금 더 쓴다 (4B 모델 기준 8192 면 수백 MB 정도 더). 요약·교정 요청에는 적용하지 않는다
+    AI_OCR_NUM_CTX: int = 8192
     # 요청 하나를 기다려 줄 최대 시간(초). 첫 요청은 모델을 GPU/메모리에 올리느라 1~3분 걸릴 수 있다
     OLLAMA_TIMEOUT_SEC: int = 300
     # 긴 문서는 이 글자 수 단위로 나눠 LLM 에 보낸다 (한 번에 너무 많이 보내면 느려지고 뒷부분을 놓친다)
@@ -125,6 +162,15 @@ class Settings(BaseSettings):
         """상대 경로를 backend 폴더 기준 절대 경로로 바꾼다. 실행 위치에 따라 경로가 달라지는 사고를 막기 위해서다."""
         value = Path(value)
         return value if value.is_absolute() else (BASE_DIR / value).resolve()
+
+    @model_validator(mode="after")
+    def _check_chunk_settings(self):
+        """청크 설정이 말이 되는지 서버 시작 때 확인한다 (잘못되면 문서마다 실패하는 대신 바로 알 수 있게)."""
+        if self.CHUNK_SIZE_CHARS < 1:
+            raise ValueError("CHUNK_SIZE_CHARS 는 1 이상이어야 합니다.")
+        if not 0 <= self.CHUNK_OVERLAP_CHARS < self.CHUNK_SIZE_CHARS:
+            raise ValueError("CHUNK_OVERLAP_CHARS 는 0 이상, CHUNK_SIZE_CHARS 보다 작아야 합니다.")
+        return self
 
     @property
     def max_file_size_bytes(self) -> int:

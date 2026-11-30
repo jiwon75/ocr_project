@@ -15,6 +15,7 @@ import { NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-
 // import { api } from './api/client'
 // import { HEALTH_POLL_MS } from './config'
 import { CONFIG_ERRORS } from './config'
+import ModelInfo from './components/ModelInfo'
 import BoardPage from './pages/BoardPage'
 import DocumentPage from './pages/DocumentPage'
 
@@ -64,6 +65,7 @@ export default function App() {
           </NavLink>
           <NavLink to="/board">변환 결과 게시판</NavLink>
         </nav>
+        <ModelInfo />
         {/* <span className={`health ${health.ready ? 'ok' : health.offline ? 'down' : 'wait'}`}>● {label}</span> */}
       </header>
       <Routes>

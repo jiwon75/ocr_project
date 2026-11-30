@@ -6,9 +6,11 @@ Ollama(내 PC 에서 LLM 을 돌려 주는 프로그램)의 HTTP API 를 부른�
 
 [왜 이렇게 나눴는지]
 - Ollama 는 "있으면 쓰는" 선택 기능이다. 연결 실패·시간 초과는 모두 LLMError 하나로 바꿔서,
-  부르는 쪽은 그 오류 문장을 화면에 보여 주기만 하면 된다. OCR 처리는 이 파일을 전혀 쓰지 않는다.
+  부르는 쪽은 그 오류 문장을 화면에 보여 주기만 하면 된다. 기본 OCR 파이프라인과 분리되어 있다.
 - 추가 라이브러리 없이 파이썬 기본 urllib 만 쓴다 (설치할 것이 늘지 않게).
 """
+import base64
+import io
 import json
 import threading
 import urllib.error
@@ -32,13 +34,28 @@ def _request(url: str, body: dict | None, timeout: float) -> dict:
         return json.loads(res.read().decode("utf-8"))
 
 
+def vision_model(settings) -> str:
+    """AI OCR 에 쓸 모델. OLLAMA_VISION_MODEL 이 비어 있으면 요약·교정과 같은 OLLAMA_MODEL."""
+    return (settings.OLLAMA_VISION_MODEL or "").strip() or settings.OLLAMA_MODEL
+
+
+def _installed(wanted: str, models: list[str]) -> bool:
+    # "gemma4" 처럼 태그 없이 적으면 Ollama 는 "gemma4:latest" 로 본다
+    return any(name in (wanted, f"{wanted}:latest") for name in models)
+
+
 def status(settings) -> dict:
     """
     LLM 도우미를 쓸 수 있는지 알려 준다. 오류를 던지지 않는다.
-    돌려주는 값: {"enabled", "reachable", "model", "model_available", "models", "message"}
+    돌려주는 값: {"enabled", "reachable", "model", "model_available", "vision_model", "vision_model_available",
+                 "models", "message", "vision_message"}
+    - model / model_available        : 요약·교정용 (OLLAMA_MODEL)
+    - vision_model / ..._available   : AI OCR 용 (OLLAMA_VISION_MODEL, 비어 있으면 model 과 같음)
     """
+    vmodel = vision_model(settings)
     info = {"enabled": settings.LLM_ENABLED, "reachable": False, "model": settings.OLLAMA_MODEL,
-            "model_available": False, "models": [], "message": None}
+            "model_available": False, "vision_model": vmodel, "vision_model_available": False,
+            "models": [], "message": None, "vision_message": None}
     if not settings.LLM_ENABLED:
         info["message"] = "LLM 도우미가 꺼져 있습니다 (.env 의 LLM_ENABLED)."
         return info
@@ -50,10 +67,13 @@ def status(settings) -> dict:
     info["reachable"] = True
     info["models"] = [m.get("name") for m in tags.get("models", [])]
     wanted = settings.OLLAMA_MODEL
-    # "gemma4" 처럼 태그 없이 적으면 Ollama 는 "gemma4:latest" 로 본다
-    info["model_available"] = any(name in (wanted, f"{wanted}:latest") for name in info["models"])
+    info["model_available"] = _installed(wanted, info["models"])
     if not info["model_available"]:
         info["message"] = f"모델 {wanted} 이(가) 설치되어 있지 않습니다. 터미널에서 `ollama pull {wanted}` 를 실행해 주세요."
+    info["vision_model_available"] = _installed(vmodel, info["models"])
+    if not info["vision_model_available"]:
+        info["vision_message"] = (f"AI OCR 모델 {vmodel} 이(가) 설치되어 있지 않습니다. "
+                                  f"터미널에서 `ollama pull {vmodel}` 를 실행해 주세요.")
     return info
 
 
@@ -73,6 +93,57 @@ def chat(settings, system: str, user: str, json_mode: bool = False) -> str:
     }
     if json_mode:
         body["format"] = "json"
+    url = settings.OLLAMA_URL.rstrip("/") + "/api/chat"
+    with _lock:
+        try:
+            res = _request(url, body, settings.OLLAMA_TIMEOUT_SEC)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:200]
+            raise LLMError(f"Ollama 가 오류를 돌려주었습니다 ({e.code}): {detail}") from e
+        except TimeoutError as e:
+            raise LLMError(f"Ollama 응답이 {settings.OLLAMA_TIMEOUT_SEC}초 안에 오지 않았습니다.") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise LLMError(f"Ollama 에 연결할 수 없습니다 ({settings.OLLAMA_URL}).") from e
+    return (res.get("message") or {}).get("content") or ""
+
+
+def shrink_image(image: bytes, max_side: int) -> bytes:
+    """
+    긴 변이 max_side 보다 크면 비율을 유지해 줄인 PNG 를 돌려준다. 작으면 원본 그대로 (0 이면 줄이지 않음).
+    qwen 계열 비전 모델은 이미지 픽셀 수에 비례해 토큰을 써서, 큰 블록은 컨텍스트를 넘기기 때문이다.
+    """
+    if max_side <= 0:
+        return image
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(image)) as img:
+            if max(img.size) <= max_side:
+                return image
+            scale = max_side / max(img.size)
+            small = img.convert("RGB").resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                                              Image.LANCZOS)
+    except OSError:
+        return image  # 열 수 없는 이미지면 그대로 보낸다 (판단은 모델·Ollama 에 맡김)
+    buf = io.BytesIO()
+    small.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def chat_image(settings, system: str, user: str, image: bytes) -> str:
+    """이미지 한 장과 지시문을 Ollama 비전 모델(vision_model: OLLAMA_VISION_MODEL, 없으면 OLLAMA_MODEL)에 보내 답변을 받는다."""
+    body = {
+        "model": vision_model(settings),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user,
+             "images": [base64.b64encode(shrink_image(image, settings.AI_OCR_MAX_IMAGE_SIDE)).decode("ascii")]},
+        ],
+        "stream": False,
+        "think": False,
+        # num_ctx: 큰 이미지 + 긴 답이 기본 4096 토큰을 넘지 않게 늘린다 (AI_OCR_NUM_CTX)
+        "options": {"temperature": 0, "num_ctx": settings.AI_OCR_NUM_CTX},
+    }
     url = settings.OLLAMA_URL.rstrip("/") + "/api/chat"
     with _lock:
         try:

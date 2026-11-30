@@ -37,6 +37,7 @@
                 │           table: 셀 구조+셀별 OCR, image: 저장+속 글자 OCR)                 │
                 │           → blocks/{block_id}.png, results/{block_id}.json                 │
                 │ 3단계     order 순서로 합치기 → output/result.txt|md → extracted_texts      │
+                │           + 청킹 → output/chunks.json → text_chunks                       │
                 └──────────────────────────────────────────────────────────────────────────┘
        API 서버(메인 프로세스)가 시간을 재다가 PROCESS_TIMEOUT_SEC 를 넘으면 워커를 강제 종료(kill)
 ```
@@ -46,7 +47,7 @@
 | 역할 | 선택 | 이유 |
 |---|---|---|
 | 레이아웃(1단계) | PP-DocLayout_plus-L | 이 PC(CPU)에서 직접 비교: S 모델은 제목·문단을 놓쳤고 plus-L 은 모두 찾음. 페이지당 약 2초 |
-| 글자 검출/인식 | PP-OCRv5 mobile det + `korean_` / `en_` rec | 빠름(블록당 0.1~0.3초). 한국어 모델은 영어도 읽음. **자동** 모드는 줄마다 두 모델 중 confidence 가 높은 쪽을 고름 → 섞인 문서 처리 |
+| 글자 검출/인식 | PP-OCRv6 tiny det (저사양 PC 실험값, 원래 PP-OCRv5 mobile det) + `korean_` / `en_` rec | 빠름(블록당 0.1~0.3초). 한국어 모델은 영어도 읽음. **자동** 모드는 줄마다 두 모델 중 confidence 가 높은 쪽을 고름 → 섞인 문서 처리 |
 | 표 구조 | SLANet_plus | 행·열·병합(colspan/rowspan)을 HTML 구조로 줌 |
 | PDF | PyMuPDF | 페이지 렌더링 + 텍스트 레이어 직접 추출을 한 라이브러리로 |
 | HWP | 직접 파싱 (olefile / zip+XML) | 아래 참고 |
@@ -81,10 +82,14 @@ uploaded_files (id PK, doc_id UNIQUE, file_name, file_path, file_type, created_a
       │  FOREIGN KEY (file_id → uploaded_files.id)
       │ 0..1
 extracted_texts (id PK, file_id, file_name, extracted_text, created_at)
+
+uploaded_files 1 ── 0..N text_chunks (id PK, file_id, chunk_index, kind, text, char_count,
+                                      overlap_chars, page_start, page_end, block_ids, created_at)
 ```
 
 - 업로드 검사 통과 → `uploaded_files` 1행. 3단계 완료 → `extracted_texts` 1행 (retry/수정 시 **같은 행 갱신**).
 - 파일 전체 실패(시간 초과·손상 등) → `extracted_texts` 에 저장하지 않음 (실패 사유는 status API·로그).
+- 3단계 완료 → `text_chunks` 에 청크 N행 (retry/수정 시 그 파일의 청크를 **통째로 다시 만듦**). 실패 파일은 청크도 없음.
 - 같은 이름의 파일이 여러 번 올라와도 `file_id` 로 연결되므로 섞이지 않습니다.
 - 프로세스마다 연결을 따로 열고, WAL 모드를 켭니다. SQL 값은 모두 `?` 자리표시자로 넣습니다.
 
@@ -115,6 +120,7 @@ backend/
       processors/         2단계: common.py, text.py, table.py, image.py
       process.py          2단계 실행 (블록 하나 / 전체)
       merge.py            3단계: 합치기 (.txt/.md) + DB 저장
+      chunking.py         3단계: 합친 결과를 검색·RAG 용 청크로 나누기 (→ chunks.json, text_chunks)
       runner.py           단계 순서·로그·실패 기록, retry, 수정 반영
       worker.py           워커 프로세스, 시간 제한, 강제 종료/재시작
       status.py storage.py errors.py
@@ -172,7 +178,7 @@ copy .env.example .env
 | `PROCESS_TIMEOUT_SEC` | 120 | 파일 하나(1~3단계) 시간 제한. 스캔본 20쪽 × 약 5초 = 약 100초 |
 | `OCR_CONFIDENCE_THRESHOLD` | 0.8 | 이보다 낮으면 "추출 실패" |
 | `TABLE_CELL_CONFIDENCE_THRESHOLD` | 0.7 | 표 칸만 따로 쓰는 신뢰도 기준. 이보다 낮으면 칸 글자 뒤에 (?) |
-| `OCR_CONFIDENCE_AGG` | mean | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`) |
+| `OCR_CONFIDENCE_AGG` | min | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`). 저사양 PC 실험으로 min (원래 mean) |
 | `IMAGE_SPLIT_MIN_GAP_PX` | 8 | 나란히 놓인 그림 여러 개(예: 마름모 택 3개)가 그림 블록 하나로 잡히면 그림마다 블록으로 나눠 그림 속 글자를 따로 읽는다. 디지털 PDF 는 PDF 안의 그림 파일 위치로, 그 밖에는 이 폭 이상의 세로 빈 띠로 나눈다. 0 이면 나누지 않음 |
 | `IMAGE_OCR_MIN_CHARS` / `IMAGE_OCR_MIN_CONFIDENCE` | 2 / 0.8 | 그림 속 글자 잡음 거르기. 글자가 2개보다 적은 조각("-", "S", "8")이나 신뢰도 0.8 미만 조각은 빼고, 결과 JSON `ocr_dropped_lines` 에 남긴다. 차트는 한 글자 값이 있어 길이 기준 예외. 0 이면 끔 |
 | `WORKER_COUNT` | 2 | 동시에 처리할 파일 수. 폴더 일괄 변환 "동시에" 가 실제로 함께 처리되려면 2 이상 |
@@ -190,20 +196,44 @@ copy .env.example .env
 - **PDF**: 글자가 그림이 아니라 진짜 글자로 들어가 선택·복사·검색·수정할 수 있습니다. 원본 페이지마다 새 A4 페이지에서 시작하고 제목·본문·표·그림을 위에서 아래로 다시 배치합니다. 한글은 PyMuPDF 에 들어 있는 글꼴을 쓰고, 쓴 글자만 넣어 파일을 줄입니다.
 - **PPT(.pptx)**: 원본 페이지 하나가 슬라이드 하나이고, 블록을 원본 위치에 글상자·PowerPoint 표·그림으로 놓아 바로 고칠 수 있습니다. 글자 크기는 원본 줄 높이로 어림하므로 PowerPoint 에서 조금 다듬어야 할 수 있습니다. 위치 정보가 없는 HWP 는 위에서부터 차례로 쌓습니다. 차트는 그림만 넣습니다 (값 표는 PDF·txt 에 있음).
 
+### 청킹 (검색·RAG 용 텍스트 조각)
+
+3단계에서 추출 텍스트를 **청크**(조각)로 나눠 `storage/{doc_id}/output/chunks.json` 과 DB `text_chunks` 에 저장합니다 (`backend/app/pipeline/chunking.py`). 결과 화면의 **청크 JSON 다운로드** 버튼이나 `GET /api/documents/{doc_id}/chunks` 로 받을 수 있습니다.
+
+| 설정 (`backend/.env`) | 기본값 | 설명 |
+|---|---|---|
+| `CHUNK_SIZE_CHARS` | 1000 | 청크 하나의 최대 글자 수 |
+| `CHUNK_OVERLAP_CHARS` | 150 | 앞 청크 끝부분을 다음 청크 앞에 겹쳐 넣는 글자 수 (0 = 안 겹침, 크기보다 작아야 함) |
+
+나누는 규칙
+1. 블록을 order 순서로 담다가 크기를 넘으면 새 청크 (블록·문장 중간에서 끊지 않음). 긴 블록만 문장 → 글자 순으로 자름
+2. 제목은 다음 블록과 붙임 (제목만 있는 청크를 만들지 않음)
+3. 표는 **중간에서 자르지 않고 통째로** 앞뒤 본문과 같은 청크에 담음 (소제목 "2. 학력사항"과 학력 표가 같이 있어야 검색됨). 청크 하나보다 큰 표만 따로 행 단위로 나눔. 청크 `kind` 는 `text`·`table`·`mixed`(본문+표). **열이 1개인 표는 본문으로 취급** (HWP 는 본문을 칸 하나짜리 표에 넣는 경우가 많음)
+4. 그림만 있는 블록은 뺌. `[추출 실패: ...]` 표시와 사용자 수정은 .txt 결과와 똑같이 들어감
+5. 청크마다 `page_start`·`page_end`·`block_ids` → 원문 위치를 찾아갈 수 있음
+
+`app/assist/core.py` 의 `chunk_texts` 는 LLM 에 잠깐 나눠 보내는 용도이고, 이 청킹은 결과로 **저장**하는 것입니다.
+
 ### AI 도우미 (Ollama, 선택)
 
-결과 화면 오른쪽 위 **AI 도우미** 상자에서 문서 **요약**과 **오타 교정 제안**을 쓸 수 있습니다.
+결과 화면 오른쪽 위 **AI 도우미** 상자에서 문서 **요약**, **오타 교정 제안**, **AI OCR 재인식**을 쓸 수 있습니다.
 내 PC 의 [Ollama](https://ollama.com) 를 쓰며, 꺼져 있거나 모델이 없으면 이유만 보여 주고 OCR 은 그대로 동작합니다.
 
+**AI한테 OCR 맡기기**는 저장된 블록 이미지들을 Ollama 비전 모델에 보내 기존 OCR 결과와 나란히 보여 줍니다. 결과는 자동으로 덮어쓰지 않으며, 사용자가 고른 블록만 수정 필드에 적용합니다. 원본 OCR 결과는 그대로 남습니다. 표는 기존 행·열 수와 AI 결과가 맞을 때 셀에 적용해 표 구조를 보존합니다. 문서의 블록 이미지마다 모델을 한 번 호출하므로 블록이 많으면 오래 걸릴 수 있습니다. 이미지 crop 이 없는 HWP 직접 파싱 블록은 대상에서 제외됩니다.
+
 ```powershell
-ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
+ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M
 ```
 
 | 항목 | 기본값 | 설명 |
 |---|---|---|
 | `LLM_ENABLED` | true | false 면 도우미를 끈다 |
 | `OLLAMA_URL` | http://localhost:11434 | Ollama 주소 |
-| `OLLAMA_MODEL` | gemma4:e4b | 이 PC(RTX 2060)에서 요약 4~5초, 교정 3~40초. 첫 요청은 모델 로딩으로 1~3분 |
+| `OLLAMA_MODEL` | gemma4:e2b | 저사양 PC(GPU 사용 불가) 실험값, 아직 측정 전. 원래 값 gemma4:e4b 는 RTX 2060 PC 에서 요약 4~5초, 교정 3~40초. 첫 요청은 모델 로딩으로 1~3분 |
+| `OLLAMA_VISION_MODEL` | (비어 있음) | AI OCR 에만 쓸 비전 모델. 비우면 `OLLAMA_MODEL` 을 같이 씀. 요약·교정과 이미지 읽기를 다른 모델로 나눌 때 사용 (예: `qwen3-vl:4b`) |
+| `AI_OCR_SKIP_TEXT_LAYER` | true | AI OCR 에서 디지털 PDF 텍스트 레이어 블록을 뺀다 (이미 정확함. 그림 블록은 계속 보냄) |
+| `AI_OCR_MAX_IMAGE_SIDE` | 1600 | AI OCR 로 보내는 이미지의 긴 변 최대 픽셀. 넘으면 줄여서 보냄 (qwen 계열의 컨텍스트 초과 방지) |
+| `AI_OCR_NUM_CTX` | 8192 | AI OCR 요청의 최대 토큰 수 (Ollama 기본 4096) |
 | `OLLAMA_TIMEOUT_SEC` | 300 | 요청 하나 최대 대기 시간 |
 | `LLM_CHUNK_CHARS` | 2500 | 긴 문서를 이 글자 수씩 나눠 보낸다 (요약은 부분 요약 → 합치기) |
 | `LLM_CORRECTION_MIN_SIMILARITY` | 0.6 | 교정 제안이 원래 글자와 (자모 기준) 이만큼 닮아야 받아 준다 |
@@ -311,10 +341,13 @@ npm run dev
 | PATCH | `/api/documents/{doc_id}/blocks/{block_id}` | `{"edited_text": "..."}` 사용자 수정 (null = 취소) |
 | GET | `/api/documents/{doc_id}/pages/{page}/image` | 원본 페이지 이미지 |
 | GET | `/api/documents/{doc_id}/result?format=txt\|md\|pdf\|pptx&page_separator=true&debug=false` | 최종 결과. pdf·pptx 는 파일로 (아래 "PDF·PPT 내보내기") |
+| GET | `/api/documents/{doc_id}/chunks` | 검색·RAG 용 청크 목록 (`text_chunks`, 위 "청킹") |
 | GET | `/api/assist/status` | Ollama 연결·모델 설치 여부 |
 | GET | `/api/documents/{doc_id}/assist` | 요약·교정 제안 결과와 진행 상태 |
 | POST | `/api/documents/{doc_id}/assist/summary` · `/assist/corrections` | 요약 / 교정 제안 시작 (202, 백그라운드) |
 | POST | `/api/documents/{doc_id}/assist/corrections/apply` | `{"sids": [1, 3]}` 고른 제안 적용 |
+| POST | `/api/documents/{doc_id}/assist/ocr` | 블록 이미지별 AI OCR 재인식 후보 만들기 (202, 백그라운드) |
+| POST | `/api/documents/{doc_id}/assist/ocr/apply` | `{"block_ids": ["p1-b001"]}` 고른 AI OCR 결과 적용 |
 
 실패 예시: `{"status": "failed", "error": {"stage": "layout", "reason": "timeout (30s)", "message": "처리 시간이 제한(30초)을 넘어 중단되었습니다. ..."}}`
 
@@ -337,6 +370,7 @@ python -m pytest -m "not models"    # 실제 모델 없이 빠르게 (약 1분)
 | `test_stage3_merge.py` | order 순서, txt/md, 구분선, 디버그 주석, DB 저장, (실제 모델) 30초 안에 끝나는지 |
 | `test_rules.py` | 규칙 1~4 (retry 후 번호 불변, 낮은 confidence → 추출 실패, bbox null, .env/.gitignore) |
 | `test_runtime.py` | health not_ready→ready, 모델 한 번만 로딩, **시간 초과 시 실제 중단 + 다음 파일 정상**, 워커 비정상 종료, 손상 파일, 로그 형식·traceback, **워커 2개면 두 파일 동시 처리** |
+| `test_chunking.py` | 청크 크기·오버랩, 순서·누락 없음, 제목 붙이기, 작은 표는 소제목과 함께·표는 안 잘림·큰 표만 행 단위 분리, 열 1개 표 = 본문, 페이지 범위, 실패 표시 유지, 잘못된 설정 거절, chunks.json·DB·API, 수정 후 다시 만들기 |
 | `test_board.py` | 게시판 목록(변환된 문서만, 최신순), 파일명 LIKE 부분 일치·특수문자, 업로드 날짜 기간(양 끝 포함), 잘못된 날짜, 페이지, 상세보기 |
 | `test_api_db.py` | 5MB 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
 
@@ -393,3 +427,27 @@ ORDER BY u.id;
   - "동시에" 의 실제 동시 처리 수는 `WORKER_COUNT` 입니다. CPU 만 쓰는 PC 에서는 두 파일이 CPU 를 나눠 써서 전체 시간이 크게 줄지 않을 수 있고, 워커마다 메모리를 약 1.5GB 씁니다. 메모리가 부족한 PC 는 `WORKER_COUNT=1` 로 두고 순서대로 방식을 쓰세요.
   - 고르기 단계의 목록(체크한 파일)은 새로고침하면 사라집니다. 변환을 시작한 뒤에는 주소(`?batch=`)에 남아서 새로고침·뒤로 가기를 해도 결과 목록이 다시 보입니다.
 - 처리 로직(`runner.run_document`)은 API 와 분리돼 있어, `worker.py` 만 Celery/RQ 로 바꾸면 작업 큐로 옮길 수 있습니다.
+
+## 저사양 PC 추천 구성 실험 (wooju_test 브랜치, 2026-11-30)
+
+기준 PC: CPU i5-6500 / GPU GTX 750(그래픽 메모리 1~2GB → 사용 불가, CPU 로 처리) / RAM 16GB, 파일당 30초 제한.
+"지금 모델보다 무겁지 않은 것" 중에서 기본값 3개를 바꿨다. **아직 비교 문서로 측정하지 않은 실험값**이다.
+
+| 설정 | 원래 값 | 실험 값 | 이유 |
+|---|---|---|---|
+| `TEXT_DET_MODEL` | PP-OCRv5_mobile_det (4.8MB) | PP-OCRv6_tiny_det (1.9MB) | 더 가볍고, 공식 정확도 표에서 v5 mobile 보다 높음 |
+| `OCR_CONFIDENCE_AGG` | mean | min | mean 으로는 오타 있는 블록도 0.8 아래로 거의 안 떨어짐 (비교 문서 151블록 중 0개) |
+| `OLLAMA_MODEL` | gemma4:e4b (6.6GB) | gemma4:e2b (4.6GB) | CPU 로 돌아 느리므로 같은 계열 작은 모델. AI OCR 때문에 이미지 지원 모델 유지 |
+
+풀 받은 뒤 할 일
+1. `backend/.env` 는 git 에 없어서 자동으로 안 바뀐다. `.env` 에 위 세 줄이 있으면 실험 값으로 고치거나 `.env.example` 을 다시 복사한다
+2. `ollama pull gemma4:e2b` (맥은 `hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M`)
+3. OCR 모델은 첫 실행 때 자동으로 내려받는다
+
+비교 방법 (원래 값과 후보를 한 번에)
+```
+backend/.venv/bin/python eval/compare_ocr.py --docs "비교 문서 폴더" --configs eval/configs/저사양_OCR_후보.json
+backend/.venv/bin/python eval/compare_llm.py --docs "비교 문서 폴더" --models gemma4:e2b gemma3:4b gemma4:e4b
+```
+확인할 것: 스캔 문서 CER, 실패 블록 수(min 으로 바꾸면 늘 수 있음), 문서별 최대 처리 시간(30초 이내인지는 저사양 PC 에서 직접)
+

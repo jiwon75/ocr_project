@@ -19,12 +19,13 @@ import threading
 
 from app.assist import core, ollama
 from app.logger import log_ctx, logger
-from app.pipeline.merge import load_results
+from app.pipeline.merge import load_results, table_to_tsv
 from app.pipeline.processors.common import now
 from app.pipeline.storage import DocStorage, read_json, write_json
 from app.pipeline.structure import load_structure
 
-KINDS = ("summary", "corrections")
+KINDS = ("summary", "corrections", "ocr")
+OCR_BLOCK_TYPES = {"title", "text", "caption", "header", "footer", "table", "image"}
 
 _running: set[tuple[str, str]] = set()  # 지금 실제로 돌고 있는 (doc_id, kind)
 _running_lock = threading.Lock()
@@ -43,6 +44,11 @@ def is_running(doc_id: str, kind: str) -> bool:
         return (doc_id, kind) in _running
 
 
+def model_for(settings, kind: str) -> str:
+    """작업 종류별로 쓰는 모델 이름. AI OCR 만 비전 모델(OLLAMA_VISION_MODEL)을 따로 쓸 수 있다."""
+    return ollama.vision_model(settings) if kind == "ocr" else settings.OLLAMA_MODEL
+
+
 def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
     """작업을 시작한다. 같은 문서의 같은 작업이 이미 돌고 있으면 False."""
     key = (storage.doc_id, kind)
@@ -50,7 +56,7 @@ def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
         if key in _running:
             return False
         _running.add(key)
-    write_json(storage.assist_json(kind), {"state": "running", "model": settings.OLLAMA_MODEL, "started_at": now(),
+    write_json(storage.assist_json(kind), {"state": "running", "model": model_for(settings, kind), "started_at": now(),
                                            "finished_at": None, "error": None})
     thread = threading.Thread(target=_run, args=(settings, storage, file_name, kind), daemon=True, name=f"assist-{kind}")
     thread.start()
@@ -70,21 +76,90 @@ def _run(settings, storage: DocStorage, file_name: str, kind: str) -> None:
 
         if kind == "summary":
             out = core.summarize(chat, core.document_text(structure, results), settings.LLM_CHUNK_CHARS)
-        else:
+        elif kind == "corrections":
             units = core.collect_units(structure, results)
             out = core.suggest_corrections(chat, units, settings.LLM_CHUNK_CHARS, settings.LLM_CORRECTION_MIN_SIMILARITY)
             out["units"] = len(units)
+        else:
+            out = _run_ocr(settings, storage, structure, results, path, base)
         write_json(path, {**base, **out, "state": "done", "finished_at": now()})
-        logger.info(f"LLM {kind} 완료 ({settings.OLLAMA_MODEL}, 청크 {out.get('chunks')}개)", extra=ctx)
+        logger.info(f"LLM {kind} 완료 ({model_for(settings, kind)}, 청크 {out.get('chunks')}개)", extra=ctx)
     except ollama.LLMError as e:
-        write_json(path, {**base, "state": "failed", "finished_at": now(), "error": str(e)})
+        latest = read_json(path) or base
+        write_json(path, {**latest, "state": "failed", "finished_at": now(), "error": str(e)})
         logger.warning(f"LLM {kind} 실패: {e}", extra=ctx)
     except Exception as e:  # 예상하지 못한 오류도 "실행 중"으로 남지 않게 기록한다
-        write_json(path, {**base, "state": "failed", "finished_at": now(), "error": "LLM 도우미 처리 중 오류가 났습니다."})
+        latest = read_json(path) or base
+        write_json(path, {**latest, "state": "failed", "finished_at": now(), "error": "LLM 도우미 처리 중 오류가 났습니다."})
         logger.error(f"LLM {kind} 오류: {type(e).__name__}: {e}", exc_info=True, extra=ctx)
     finally:
         with _running_lock:
             _running.discard((storage.doc_id, kind))
+
+
+OCR_SYSTEM = """너는 문서 이미지의 OCR 엔진이다.
+이미지에 실제로 보이는 글자만 그대로 옮겨 적는다. 맞춤법이나 오타를 고치거나 문맥으로 빈 글자를 추측하지 않는다.
+읽기 순서와 문단 줄바꿈을 보존한다. 표는 행마다 한 줄, 칸 사이는 탭으로 구분한다.
+설명, 요약, 머리말, Markdown 코드 블록 없이 인식한 내용만 출력한다. 판독할 수 없는 부분은 [판독 불가]로 표시한다."""
+
+
+def _current_ocr_text(block: dict, result: dict) -> str:
+    """후보를 비교하고 적용할 때 쓸 현재 결과. 사용자 수정이 있으면 수정본을 기준으로 삼는다."""
+    if result.get("edited_text") is not None:
+        return str(result["edited_text"])
+    if block["type"] == "table" and result.get("table"):
+        return table_to_tsv(block["block_id"], result["table"])
+    if block["type"] == "image":
+        if result.get("chart_table"):
+            return table_to_tsv(block["block_id"], result["chart_table"])
+        return str(result.get("ocr_text") or result.get("text") or result.get("raw_text") or "")
+    if result.get("status") == "done":
+        return str(result.get("text") or "")
+    return str(result.get("raw_text") or result.get("text") or "")
+
+
+def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path, base: dict) -> dict:
+    """각 블록 crop을 비전 모델에 보내 재인식 후보를 만든다. 기존 OCR 결과 파일은 수정하지 않는다."""
+    candidates_blocks = [
+        block for block in sorted(structure["blocks"], key=lambda b: b["order"])
+        if block.get("type") in OCR_BLOCK_TYPES
+        and storage.block_image(block["block_id"]).is_file()
+        and results.get(block["block_id"]) is not None
+    ]
+    # 디지털 PDF 텍스트 레이어 블록은 이미 정확하므로 보내지 않는다 (AI_OCR_SKIP_TEXT_LAYER). 그림 블록은 OCR 로 읽으므로 보낸다
+    targets = [b for b in candidates_blocks if not _skip_text_layer(settings, b)]
+    skipped = len(candidates_blocks) - len(targets)
+    candidates = []
+    progress = {"done": 0, "total": len(targets)}
+    write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
+    for block in targets:
+        block_id = block["block_id"]
+        original = _current_ocr_text(block, results[block_id])
+        kind_hint = "표" if block["type"] == "table" else "문서 영역"
+        table = results[block_id].get("table") or {}
+        table_shape = f" 표는 {table.get('n_rows', 0)}행 {table.get('n_cols', 0)}열을 유지하고 병합된 칸은 빈칸으로 두세요." if block["type"] == "table" else ""
+        prompt = f"첨부한 {kind_hint} 이미지에서 글자만 정확히 옮겨 적어 주세요.{table_shape} 블록 ID: {block_id}"
+        recognized = ollama.chat_image(settings, OCR_SYSTEM, prompt, storage.block_image(block_id).read_bytes()).strip()
+        candidate = {"block_id": block_id, "type": block["type"], "original": original,
+                     "recognized": recognized, "applied": False, "applicable": bool(recognized)}
+        if block["type"] == "table":
+            rows = [line.split("\t") for line in recognized.strip().splitlines()] if recognized.strip() else []
+            shape_ok = (len(rows) == table.get("n_rows") and
+                        all(len(row) == table.get("n_cols") for row in rows))
+            candidate["table_grid"] = rows if shape_ok else None
+            candidate["applicable"] = bool(recognized and shape_ok)
+            if recognized and not shape_ok:
+                candidate["apply_note"] = "AI가 읽은 표의 행·열 수가 원본 표와 달라 표 구조를 보존해 적용할 수 없습니다."
+        candidates.append(candidate)
+        progress = {"done": len(candidates), "total": len(targets)}
+        write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
+    return {"candidates": candidates, "progress": progress, "total": len(targets), "skipped_text_layer": skipped}
+
+
+def _skip_text_layer(settings, block: dict) -> bool:
+    """AI OCR 에서 뺄 블록인지: 디지털 PDF 텍스트 레이어에서 바로 꺼낸 글자 블록 (그림 블록은 제외하지 않음)."""
+    return (getattr(settings, "AI_OCR_SKIP_TEXT_LAYER", True)
+            and block.get("source") == "text-layer" and block.get("type") != "image")
 
 
 def apply_corrections(storage: DocStorage, sids: list[int]) -> dict:
@@ -114,3 +189,44 @@ def apply_corrections(storage: DocStorage, sids: list[int]) -> dict:
         write_json(storage.block_result(block_id), changed[block_id])
     write_json(path, data)
     return {"applied": applied, "skipped": skipped, "blocks": sorted(touched)}
+
+
+def apply_ocr(storage: DocStorage, block_ids: list[str]) -> dict:
+    """사용자가 고른 AI OCR 후보만 edited_text 로 적용한다. 기존 OCR 필드는 보존한다."""
+    path = storage.assist_json("ocr")
+    data = read_json(path) or {}
+    if data.get("state") != "done":
+        return {"applied": [], "skipped": block_ids, "blocks": [], "ocr": data}
+    wanted = set(block_ids)
+    applied, skipped, unapplicable, touched = [], [], [], []
+    for candidate in data.get("candidates", []):
+        block_id = candidate["block_id"]
+        if block_id not in wanted or candidate.get("applied"):
+            continue
+        if not candidate.get("applicable", True):
+            unapplicable.append(block_id)
+            continue
+        result = read_json(storage.block_result(block_id))
+        block = {"type": candidate["type"], "block_id": block_id}
+        if (result is None or not candidate.get("recognized", "").strip()
+                or _current_ocr_text(block, result) != candidate.get("original", "")):
+            skipped.append(block_id)
+            continue
+        if candidate["type"] == "table":
+            table = result.get("table") or {}
+            grid = candidate.get("table_grid") or []
+            if len(grid) != table.get("n_rows") or any(len(row) != table.get("n_cols") for row in grid):
+                unapplicable.append(block_id)
+                continue
+            result["edited_text"] = None
+            for cell in table.get("cells", []):
+                cell["edited_text"] = grid[cell["row"]][cell["col"]]
+        else:
+            result["edited_text"] = candidate["recognized"]
+        result["edited_at"] = now()
+        write_json(storage.block_result(block_id), result)
+        candidate["applied"] = True
+        applied.append(block_id)
+        touched.append(block_id)
+    write_json(path, data)
+    return {"applied": applied, "skipped": skipped, "unapplicable": unapplicable, "blocks": touched, "ocr": data}

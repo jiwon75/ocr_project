@@ -42,6 +42,20 @@ def test_validate_suggestion(item, ok):
     assert (core.validate_suggestion(item, UNITS, 0.6) is None) == ok
 
 
+# 위 UNITS 는 다른 테스트(제안 순서·규칙 제안)도 같이 써서, 숫자 테스트용 조각은 따로 둔다
+YEAR_UNITS = {"y": {"id": "y", "block_id": "p1-b001", "text": "2025년 141만 명, 2O26년 계획"}}
+
+
+@pytest.mark.parametrize("wrong, right, ok", [
+    # [규칙 2] 이미 숫자인 글자를 다른 숫자로 바꾸면 내용 추측이다 (실제 LLM 이 "문맥상 2023년" 이라며 낸 제안)
+    ("2025년", "2023년", False),
+    ("2O26년", "2026년", True),  # 숫자 자리의 영문자 O → 0 은 그대로 허용
+])
+def test_validate_suggestion_keeps_real_digits(wrong, right, ok):
+    item = {"id": "y", "wrong": wrong, "right": right}
+    assert (core.validate_suggestion(item, YEAR_UNITS, 0.6) is None) == ok
+
+
 @pytest.mark.parametrize("text, expected", [
     ("미국나스닥1DD+15%", [("1DD", "100")]),
     ("가격 5OO원, 1O5번", [("5OO", "500"), ("1O5", "105")]),
@@ -205,3 +219,102 @@ def test_api_summary_and_corrections_flow(client, settings, tmp_path, monkeypatc
     assert r.json()["corrections"]["suggestions"][0]["applied"] is True
     assert "첫 번째 문장입니다." in client.get(f"/api/documents/{doc['doc_id']}/result").text
     assert client.post(f"{base}/corrections/apply", json={"sids": []}).status_code == 422
+
+
+# ---- 비전 모델 나누기 (OLLAMA_VISION_MODEL) ----
+
+def test_vision_model_falls_back_to_main_model(settings):
+    assert ollama.vision_model(settings.model_copy(update={"OLLAMA_VISION_MODEL": ""})) == settings.OLLAMA_MODEL
+    split = settings.model_copy(update={"OLLAMA_VISION_MODEL": " qwen3-vl:4b "})
+    assert ollama.vision_model(split) == "qwen3-vl:4b"
+    assert jobs.model_for(split, "ocr") == "qwen3-vl:4b"
+    assert jobs.model_for(split, "summary") == jobs.model_for(split, "corrections") == split.OLLAMA_MODEL
+
+
+def test_chat_uses_main_model_and_chat_image_uses_vision_model(settings, monkeypatch):
+    split = settings.model_copy(update={"OLLAMA_MODEL": "text-model", "OLLAMA_VISION_MODEL": "vision-model"})
+    sent = []
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: sent.append(body["model"]) or {"message": {"content": "ok"}})
+    ollama.chat(split, "s", "u")
+    ollama.chat_image(split, "s", "u", b"img")
+    assert sent == ["text-model", "vision-model"]
+
+
+def test_status_reports_vision_model_separately(settings, monkeypatch):
+    split = settings.model_copy(update={"LLM_ENABLED": True, "OLLAMA_MODEL": "text-model", "OLLAMA_VISION_MODEL": "vision-model"})
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: {"models": [{"name": "text-model:latest"}]})
+    info = ollama.status(split)
+    assert info["model_available"] is True and info["message"] is None
+    assert info["vision_model"] == "vision-model" and info["vision_model_available"] is False
+    assert "ollama pull vision-model" in info["vision_message"]
+
+
+def test_api_ocr_needs_vision_model_but_summary_does_not(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(ollama, "status", lambda s: {"reachable": True, "model_available": True, "message": None,
+                                                     "vision_model_available": False, "vision_message": "비전 모델 없음"})
+    monkeypatch.setattr(ollama, "chat", lambda s, system, user, json_mode=False: "가짜 요약입니다.")
+    doc = _upload(client, samples.make_fake_page(tmp_path / "p.png"))
+    _wait(client, doc["doc_id"])
+    base = f"/api/documents/{doc['doc_id']}/assist"
+    r = client.post(f"{base}/ocr")
+    assert r.status_code == 409 and r.json()["detail"] == "비전 모델 없음"
+    assert client.post(f"{base}/summary").status_code == 202
+
+
+def test_api_models_shows_effective_models(client, settings, monkeypatch):
+    monkeypatch.setattr(ollama, "status", lambda s: {
+        "enabled": True, "reachable": True, "model": "text-model", "model_available": True,
+        "vision_model": "vision-model", "vision_model_available": False, "message": None})
+    data = client.get("/api/models").json()
+    assert [m["key"] for m in data["ocr"]] == ["LAYOUT_MODEL", "TEXT_DET_MODEL", "TEXT_REC_MODEL_KO",
+                                               "TEXT_REC_MODEL_EN", "TABLE_MODEL"]
+    assert data["ocr"][1]["model"] == settings.TEXT_DET_MODEL
+    assert data["judge"] == {"confidence_threshold": settings.OCR_CONFIDENCE_THRESHOLD,
+                             "confidence_agg": settings.OCR_CONFIDENCE_AGG}
+    text, vision = data["llm"]["items"]
+    assert (text["model"], text["available"]) == ("text-model", True)
+    assert (vision["model"], vision["available"], vision["shared"]) == ("vision-model", False, False)
+
+
+@pytest.mark.parametrize("block, skip_on, skipped", [
+    ({"type": "text", "source": "text-layer"}, True, True),    # 디지털 PDF 글자 → 이미 정확해서 뺌
+    ({"type": "table", "source": "text-layer"}, True, True),
+    ({"type": "image", "source": "text-layer"}, True, False),  # 디지털 PDF 안의 그림은 OCR 로 읽으므로 보냄
+    ({"type": "text", "source": "ocr"}, True, False),          # 스캔 블록은 보냄
+    ({"type": "text", "source": "text-layer"}, False, False),  # 설정을 끄면 예전처럼 모두 보냄
+])
+def test_ai_ocr_skips_text_layer_blocks(settings, block, skip_on, skipped):
+    s = settings.model_copy(update={"AI_OCR_SKIP_TEXT_LAYER": skip_on})
+    assert jobs._skip_text_layer(s, block) is skipped
+
+
+def test_shrink_image_keeps_small_and_shrinks_large():
+    import io
+
+    from PIL import Image
+
+    def png(w, h):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), "white").save(buf, format="PNG")
+        return buf.getvalue()
+
+    small = png(800, 600)
+    assert ollama.shrink_image(small, 1600) is small            # 작으면 그대로
+    big = ollama.shrink_image(png(3000, 4000), 1600)
+    assert Image.open(io.BytesIO(big)).size == (1200, 1600)      # 긴 변 1600, 비율 유지
+    assert ollama.shrink_image(png(3000, 4000), 0) != big          # 0 이면 줄이지 않음
+
+
+def test_chat_image_sends_shrunk_image_and_bigger_context(settings, monkeypatch):
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (3000, 2000), "white").save(buf, format="PNG")
+    sent = {}
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: sent.update(body) or {"message": {"content": "ok"}})
+    ollama.chat_image(settings.model_copy(update={"AI_OCR_MAX_IMAGE_SIDE": 1500, "AI_OCR_NUM_CTX": 8192}), "s", "u", buf.getvalue())
+    img = Image.open(io.BytesIO(base64.b64decode(sent["messages"][1]["images"][0])))
+    assert img.size == (1500, 1000) and sent["options"]["num_ctx"] == 8192
