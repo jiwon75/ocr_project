@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from app import db
 from app.assist import jobs as assist_jobs
 from app.logger import log_ctx, logger, stage_log
-from app.models.schemas import EditRequest, StatusResponse, UploadResponse
+from app.models.schemas import DeleteDocumentsRequest, EditRequest, StatusResponse, UploadResponse
 from app.pipeline import runner
 from app.pipeline.engines import LANGUAGES
 from app.pipeline import export
@@ -209,6 +209,45 @@ def list_documents(
     return {"total": total, "page": page, "size": size, "items": items}
 
 
+def _busy_reason(request: Request, doc_id: str) -> str | None:
+    """지금 지우면 안 되는 이유. 괜찮으면 None. 작업이 쓰고 있는 폴더를 지우면 그 작업이 오류로 끝나기 때문."""
+    if request.app.state.pool.is_busy(doc_id):
+        return "이 문서는 지금 변환 중입니다. 끝난 뒤에 삭제해 주세요."
+    if any(assist_jobs.is_running(doc_id, kind) for kind in assist_jobs.KINDS):
+        return "AI 도우미 작업이 진행 중입니다. 끝난 뒤에 삭제해 주세요."
+    return None
+
+
+def _remove(request: Request, row: dict) -> None:
+    """DB 기록(세 테이블, 한 트랜잭션) + 저장 폴더를 지운다. 로그에는 삭제했다는 기록을 남긴다."""
+    settings = request.app.state.settings
+    db.delete_document(settings.DB_PATH, row["doc_id"])
+    shutil.rmtree(DocStorage(settings.STORAGE_DIR, row["doc_id"]).root, ignore_errors=True)
+    logger.info("문서 삭제 (DB 기록 + 저장 폴더)", extra=log_ctx(row["doc_id"], row["file_name"], "delete"))
+
+
+@router.post("/delete")
+def delete_documents(request: Request, body: DeleteDocumentsRequest):
+    """
+    게시판에서 체크한 문서들을 한 번에 지운다 (목록의 [선택 삭제]). 되돌릴 수 없다.
+    문서마다 아래 DELETE /{doc_id} 와 같은 규칙으로 지우고, 지울 수 없는 문서는 건너뛰어 나머지는 계속 지운다.
+    돌려주는 값: {"deleted": [doc_id...], "skipped": [{"doc_id", "file_name", "reason"}], "not_found": [doc_id...]}
+    """
+    out = {"deleted": [], "skipped": [], "not_found": []}
+    for doc_id in dict.fromkeys(body.doc_ids):  # 같은 id 가 두 번 와도 한 번만
+        row = db.get_uploaded_file(request.app.state.settings.DB_PATH, doc_id) if is_valid_doc_id(doc_id) else None
+        if not row:
+            out["not_found"].append(doc_id)
+            continue
+        reason = _busy_reason(request, doc_id)
+        if reason:
+            out["skipped"].append({"doc_id": doc_id, "file_name": row["file_name"], "reason": reason})
+            continue
+        _remove(request, row)
+        out["deleted"].append(doc_id)
+    return out
+
+
 @router.delete("/{doc_id}", status_code=204)
 def delete_document(request: Request, doc_id: str):
     """
@@ -216,19 +255,15 @@ def delete_document(request: Request, doc_id: str):
     - DB: uploaded_files · extracted_texts · text_chunks 의 이 문서 기록
     - 파일: storage/{doc_id}/ 폴더 전체 (원본, 페이지·블록 이미지, 블록 결과, AI 도우미 결과, 다운로드 파일)
     - 로그(logs/app.log)는 남긴다. 언제 무엇을 처리·삭제했는지 기록이 필요하기 때문
-    처리 중(대기·변환)이거나 AI 도우미가 도는 중이면 409 로 거절한다. 작업이 쓰고 있는 폴더를 지우면 그 작업이 오류로 끝나기 때문.
+    처리 중(대기·변환)이거나 AI 도우미가 도는 중이면 409 로 거절한다.
     """
     if not is_valid_doc_id(doc_id):
         raise HTTPException(404, "문서를 찾을 수 없습니다.")
-    settings = request.app.state.settings
     row = _file_row(request, doc_id)
-    if request.app.state.pool.is_busy(doc_id):
-        raise HTTPException(409, "이 문서는 지금 변환 중입니다. 끝난 뒤에 삭제해 주세요.")
-    if any(assist_jobs.is_running(doc_id, kind) for kind in assist_jobs.KINDS):
-        raise HTTPException(409, "AI 도우미 작업이 진행 중입니다. 끝난 뒤에 삭제해 주세요.")
-    db.delete_document(settings.DB_PATH, doc_id)
-    shutil.rmtree(DocStorage(settings.STORAGE_DIR, doc_id).root, ignore_errors=True)
-    logger.info("문서 삭제 (DB 기록 + 저장 폴더)", extra=log_ctx(doc_id, row["file_name"], "delete"))
+    reason = _busy_reason(request, doc_id)
+    if reason:
+        raise HTTPException(409, reason)
+    _remove(request, row)
     return Response(status_code=204)
 
 

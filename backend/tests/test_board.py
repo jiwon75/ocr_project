@@ -149,3 +149,26 @@ def test_delete_refused_while_busy(client, tmp_path, monkeypatch):
     r = client.delete(f"/api/documents/{doc['doc_id']}")
     assert r.status_code == 409 and "AI 도우미" in r.json()["detail"]
     assert client.get(f"/api/documents/{doc['doc_id']}/text").status_code == 200  # 거절됐으니 그대로 남음
+
+
+def test_delete_many_with_skips(client, settings, tmp_path, monkeypatch):
+    docs = [_upload(client, samples.make_fake_page(tmp_path / f"묶음{i}.png")) for i in range(3)]
+    for d in docs:
+        _wait(client, d["doc_id"])
+    ids = [d["doc_id"] for d in docs]
+    busy = ids[2]
+    monkeypatch.setattr(client.app.state.pool, "is_busy", lambda d: d == busy)   # 세 번째는 변환 중인 것처럼
+    missing = str(uuid.uuid4())
+    r = client.post("/api/documents/delete", json={"doc_ids": [ids[0], ids[1], ids[0], busy, missing, "not-a-uuid"]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] == [ids[0], ids[1]]                          # 같은 id 두 번 → 한 번만
+    assert [s["doc_id"] for s in body["skipped"]] == [busy] and "변환 중" in body["skipped"][0]["reason"]
+    assert body["not_found"] == [missing, "not-a-uuid"]
+    left = [i["doc_id"] for i in client.get("/api/documents?size=100").json()["items"]]
+    assert ids[0] not in left and ids[1] not in left and busy in left  # 건너뛴 문서는 남음
+
+
+def test_delete_many_validates_body(client):
+    assert client.post("/api/documents/delete", json={"doc_ids": []}).status_code == 422          # 빈 목록
+    assert client.post("/api/documents/delete", json={"doc_ids": ["x"] * 101}).status_code == 422  # 100개 초과

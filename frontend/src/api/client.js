@@ -56,6 +56,8 @@ export const api = {
   documentText: (docId) => request(`/documents/${docId}/text`),
   /** 문서 완전 삭제 (DB 기록 + 저장 파일). 성공하면 204 라 본문이 없어서 raw 로 받는다 */
   deleteDocument: (docId) => request(`/documents/${docId}`, { method: 'DELETE', raw: true }),
+  /** 여러 문서 한 번에 삭제. 돌려주는 값: { deleted: [id], skipped: [{doc_id, file_name, reason}], not_found: [id] } */
+  deleteDocuments: (docIds) => request('/documents/delete', { method: 'POST', body: JSON.stringify({ doc_ids: docIds }) }),
 
   status: (docId) => request(`/documents/${docId}/status`),
   blocks: (docId) => request(`/documents/${docId}/blocks`),
