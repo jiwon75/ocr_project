@@ -18,7 +18,9 @@ from app.pipeline.processors.common import (
     now,
     ocr_lines,
     read_source,
+    sort_lines,
 )
+from app.pipeline.preprocess import pdf_words_in_bbox
 import re
 
 import numpy as np
@@ -123,6 +125,30 @@ def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float,
     return kept, dropped
 
 
+def merge_text_layer(ocr: list[dict], stored: list[dict], offset: tuple[float, float]) -> list[dict]:
+    """
+    디지털 PDF 의 그림 블록: 그림 위에 PDF 글자로 적힌 설명(파일에 저장된 글자)은 그대로 쓰고,
+    그 자리와 겹치지 않는 OCR 줄(그림 안에 그려진 글자)만 더한다.
+    실제 사례: SQLD 요약노트 9쪽 "트랜젝션의 특징" 그림 — 설명 글이 PDF 글자인데 OCR 로 읽어
+    "트랜젝션실행전DB데이터에" 처럼 띄어쓰기가 빠졌다.
+    stored 는 페이지 좌표, ocr 와 돌려주는 값은 crop 좌표.
+    """
+    ox, oy = offset
+    tl = [{**l, "box": [l["box"][0] - ox, l["box"][1] - oy, l["box"][2] - ox, l["box"][3] - oy]}
+          for l in stored if (l.get("text") or "").strip() and _CHAR_RE.search(l["text"])]
+    if not tl:
+        return ocr
+
+    def covered(o):
+        b = o["box"]
+        area = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+        inter = sum(max(0, min(b[2], t["box"][2]) - max(b[0], t["box"][0])) * max(0, min(b[3], t["box"][3]) - max(b[1], t["box"][1]))
+                    for t in tl)
+        return inter / area >= 0.3
+
+    return sort_lines(tl + [o for o in ocr if not covered(o)])
+
+
 def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     """
     받는 값: 처리 상자, 이미지 블록
@@ -141,7 +167,7 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
                 im.save(ctx.storage.block_image(block["block_id"]))
                 crop = np.asarray(im)
     else:
-        crop, _ = crop_block(ctx, block)
+        crop, offset = crop_block(ctx, block)
 
     image_path = ctx.storage.block_image(block["block_id"])
     lines, ocr_error = [], None
@@ -158,6 +184,10 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
     is_chart = block.get("label") == "chart"
     lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart)
+    if block.get("source") == "text-layer" and crop is not None and ctx.pdf_path is not None:
+        info = ctx.page_info(block["page"])
+        stored = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"])
+        lines = merge_text_layer(lines, stored, offset)
 
     result.update(
         status="done",

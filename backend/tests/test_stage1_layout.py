@@ -300,3 +300,35 @@ def test_composite_image_with_table_is_split_into_parts():
     # 표가 안 들어 있는 보통 그림은 그대로
     photo = {**img, "bbox": [0, 0, 300, 300]}
     assert split_composite_images(Engines(), None, [photo]) == [photo]
+
+
+def test_diagram_text_blocks_are_absorbed_into_image():
+    """SQLD 요약노트 9쪽 "트랜젝션의 특징" 도식: 그림 안·그림 아래 가장자리의 설명 글 블록을 그림 하나로 합친다."""
+    from app.pipeline.layout import absorb_diagram_text
+
+    img = {"type": "image", "label": "image", "score": 0.8, "bbox": [786.5, 1758.8, 1477.0, 2062.7]}
+
+    def text(b):
+        return {"type": "text", "label": "text", "score": 0.5, "bbox": b}
+
+    caption = {"type": "caption", "label": "caption", "score": 0.6, "bbox": [765.5, 1734.1, 925.2, 1757.2]}
+    inner, right, left = text([1227.9, 1846.1, 1474.8, 1956.1]), text([1203.9, 2062.6, 1479.0, 2115.8]), text([770.6, 2069.6, 1032.2, 2147.9])
+    far = text([20, 2250, 700, 2300])  # 떨어진 본문은 그대로
+    out = absorb_diagram_text([caption, img, inner, right, left, far])
+    assert out == [caption, img, far]
+    assert img["bbox"] == [770.6, 1758.8, 1479.0, 2147.9]
+
+    # 안에 글 블록이 없는 그림은 아래에 붙은 글(그림 설명)도 합치지 않는다
+    photo = {"type": "image", "label": "image", "score": 0.8, "bbox": [0, 0, 300, 300]}
+    below = text([0, 302, 300, 330])
+    assert absorb_diagram_text([photo, below]) == [photo, below]
+
+
+def test_image_block_keeps_pdf_text_over_ocr():
+    from app.pipeline.processors.image import merge_text_layer
+
+    ocr = [{"text": "트랜젝션실행전DB데이터에", "confidence": 0.9, "box": [440, 87, 690, 110]},
+           {"text": "원자성", "confidence": 0.99, "box": [130, 40, 190, 65]}]
+    stored = [{"text": "트랜젝션 실행전 DB 데이터에", "confidence": None, "box": [1227.9, 1846.1, 1474.8, 1868.0]}]
+    out = merge_text_layer(ocr, stored, (786.5, 1758.8))
+    assert [l["text"] for l in out] == ["원자성", "트랜젝션 실행전 DB 데이터에"]

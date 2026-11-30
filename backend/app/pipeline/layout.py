@@ -436,6 +436,36 @@ def split_composite_images(engines, page_rgb: np.ndarray, blocks: list[dict]) ->
     return out
 
 
+def absorb_diagram_text(blocks: list[dict]) -> list[dict]:
+    """
+    그림 블록 안에 글 블록이 들어 있으면(표는 없음) 그 그림은 설명 글이 붙은 도식이다. 글 블록을 그림 블록에 합친다.
+    도식의 설명 글이 그림 상자 바로 아래로 조금 삐져나와 따로 잡힌 글 블록(그림 가장자리에 붙어 있고 그림 폭 안)도 함께 합친다.
+    실제 사례: SQLD 요약노트 9쪽 "트랜젝션의 특징" 도식 — 가운데 "트랜젝션" 과 원자성·일관성·고립성·지속성 설명이
+    그림 하나와 글 블록 세 개(그림 안 1, 그림 아래 가장자리 2)로 나뉘어 나왔다.
+    그림 글자는 2단계에서 그림 블록을 읽을 때 함께 나온다 (디지털 PDF 면 PDF 글자를 그대로 쓴다).
+    """
+    tables = [b for b in blocks if b["type"] == "table"]
+    out = list(blocks)
+    for img in [b for b in blocks if b["type"] == "image"]:
+        if any(_mostly_inside(t["bbox"], img["bbox"], 0.5) for t in tables):
+            continue  # 표가 든 그림은 split_composite_images 가 나눈다
+        texts = [b for b in out if b["type"] == "text" and b is not img]
+        inner = [t for t in texts if _mostly_inside(t["bbox"], img["bbox"], 0.8)]
+        if not inner:
+            continue
+        x0, y0, x1, y1 = img["bbox"]
+        tol = 0.05 * (x1 - x0)
+        edge = [t for t in texts if t not in inner and t["bbox"][0] >= x0 - tol and t["bbox"][2] <= x1 + tol
+                and (abs(t["bbox"][1] - y1) <= 0.03 * (y1 - y0) or abs(t["bbox"][3] - y0) <= 0.03 * (y1 - y0))]
+        merged = inner + edge
+        box = [min([x0] + [t["bbox"][0] for t in merged]), min([y0] + [t["bbox"][1] for t in merged]),
+               max([x1] + [t["bbox"][2] for t in merged]), max([y1] + [t["bbox"][3] for t in merged])]
+        out = [b for b in out if not any(b is t for t in merged)]
+        img["bbox"] = [round(v, 1) for v in box]
+        img["absorbed_text"] = len(merged)
+    return out
+
+
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
                        sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
                        image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0) -> list[dict]:
@@ -467,6 +497,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
     blocks = drop_duplicate_tables(blocks)
     blocks = split_composite_images(engines, page_rgb, blocks)
+    blocks = absorb_diagram_text(blocks)
     tables = [b for b in blocks if b["type"] == "table"]
     blocks = [b for b in blocks if b["type"] == "table" or not any(_mostly_inside(b["bbox"], t["bbox"], 0.8) for t in tables)]
     if not blocks:
