@@ -13,6 +13,8 @@
 """
 from pathlib import Path
 
+import re
+
 import numpy as np
 from PIL import Image
 
@@ -187,6 +189,42 @@ def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float
     return groups
 
 
+_HANGUL_OR_DIGIT_RE = re.compile(r"[가-힣0-9]")
+
+
+def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list[list[float]]:
+    """
+    글자 검출기가 아이콘(집·돋보기 모양 등)을 글자로 잡은 상자를 뺀다.
+    (실제 사례: 쇼핑앱 캡처의 홈·검색 아이콘이 "AQ" 로 읽혀 글 블록이 됐다)
+    짧은 상자만 읽어 본다. 아이콘으로 보는 조건(모두 만족):
+      - 한글·숫자 없이 1~2 글자로 읽힘
+      - 한국어 모델은 거의 못 읽음(신뢰도 0.6 미만) — 한국어 문서 속 진짜 글자는 한국어 모델도 읽는다
+      - 상자 폭이 글자 수에 비해 넓음(글자 하나가 정사각형보다 넓다) — "OK" 같은 진짜 짧은 글자는 좁다
+    두 모델 결과(candidates)가 없으면(언어를 하나만 쓰는 경우) 아무것도 빼지 않는다.
+    """
+    h, w = page_rgb.shape[:2]
+    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1])]
+    if not short or not hasattr(engines, "recognize"):
+        return boxes
+    crops = [page_rgb[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for b in short]
+    keep = [(c.size > 0) for c in crops]
+    recs = engines.recognize([c for c, k in zip(crops, keep) if k], "auto")
+    icons = set()
+    it = iter(recs)
+    for b, k in zip(short, keep):
+        if not k:
+            continue
+        r = next(it)
+        cands = r.get("candidates") or {}
+        text = re.sub(r"\s", "", r.get("text") or "")
+        if ("ko" not in cands or not text or len(text) > 2 or _HANGUL_OR_DIGIT_RE.search(text)
+                or cands["ko"].get("confidence", 0) >= 0.6):
+            continue
+        if (b[2] - b[0]) >= len(text) * (b[3] - b[1]):
+            icons.add(id(b))
+    return [b for b in boxes if id(b) not in icons]
+
+
 def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], source: str, min_height_ratio: float = 0.0) -> list[dict]:
     """
     레이아웃 모델이 놓친 글자를 찾는다. (실제 사례: 영상 캡처 아래쪽 자막을 아무 블록으로도 잡지 않아 결과에서 통째로 빠졌다)
@@ -205,6 +243,8 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         return _mostly_inside(b, blk["bbox"]) if blk["type"] == "table" else _inside(b, blk["bbox"])
 
     loose = [b for b in engines.detect_text(page_rgb) if not any(covered(b, blk) for blk in blocks)]
+    if page_rgb is not None:
+        loose = _drop_icons(engines, page_rgb, loose)
     found = []
     table_box = _table_from_boxes(loose)
     if table_box is not None:
@@ -215,7 +255,9 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
     # 줄마다 먼저 버리면 큰 글자 바로 위·아래의 조금 작은 줄까지 사라진다
     # (실제 사례: SQLD 요약노트 1쪽 "꿈꾸는 / 라이언" 에서 높이 55px 인 "꿈꾸는" 줄이 기준 65px 에 걸려 "라이언" 만 남았다)
     if min_height_ratio and page_rgb is not None:
-        min_h = page_rgb.shape[0] * min_height_ratio
+        # 기준은 페이지의 짧은 변. 세로로 긴 휴대폰 화면 캡처에서 높이를 기준으로 하면 탭 이름("리뷰 145", "사이즈")까지
+        # 작은 글자로 버려졌다 (실제 사례: 1206×2622 쇼핑앱 캡처). 가로로 긴 영상 화면은 예전과 같다(짧은 변 = 높이)
+        min_h = min(page_rgb.shape[:2]) * min_height_ratio
         tall = [b for b in loose if b[3] - b[1] >= min_h]
         groups = [g for g in _group_boxes(loose, 0.6) if any(_inside(b, g) for b in tall)]
     else:

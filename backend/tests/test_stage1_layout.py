@@ -60,6 +60,37 @@ def test_small_line_next_to_big_line_is_kept():
     assert [b["bbox"] for b in found] == [[1230, 72, 1442, 199]]
 
 
+def test_phone_capture_keeps_tab_names_and_drops_icons():
+    """쇼핑앱 캡처(1206×2622): 탭 이름("리뷰 145", "사이즈", 높이 45)은 블록으로 남기고, 홈·검색 아이콘("AQ" 로 읽힘)은 뺀다.
+    작은 글자 기준은 페이지의 짧은 변(폭) × 비율이다."""
+    import numpy as np
+    from app.pipeline.layout import uncovered_text_blocks
+
+    boxes = {"리뷰 145": [380, 360, 525, 405], "사이즈": [700, 360, 805, 405], "문의": [1020, 360, 1090, 405],
+             "AQ": [808, 216, 1012, 295], "OK": [500, 1200, 560, 1250]}
+    reads = {"AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.55, 0.99)}
+
+    class _Eng:
+        def detect_text(self, page):
+            self.order = list(boxes)
+            return [list(b) for b in boxes.values()]
+
+        def recognize(self, images, language):
+            out = []
+            names = [n for n in self.order if (boxes[n][2] - boxes[n][0]) <= 3 * (boxes[n][3] - boxes[n][1])]
+            for n in names:
+                text, ko, en = reads.get(n, (n, 0.99, 0.5))
+                out.append({"text": text, "confidence": max(ko, en), "lang": "en",
+                            "candidates": {"ko": {"text": text, "confidence": ko}, "en": {"text": text, "confidence": en}}})
+            return out
+
+    found = uncovered_text_blocks(_Eng(), np.zeros((2622, 1206, 3), np.uint8), [], "ocr", 0.03)
+    bboxes = [b["bbox"] for b in found]
+    assert boxes["AQ"] not in bboxes  # 아이콘은 빠진다
+    for name in ("리뷰 145", "사이즈", "문의", "OK"):
+        assert boxes[name] in bboxes, name
+
+
 def _b(name, x1, y1, x2, y2):
     return {"name": name, "bbox": [x1, y1, x2, y2]}
 
