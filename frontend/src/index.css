@@ -647,6 +647,15 @@ select {
   color: #e67700;
   margin: 6px 0;
 }
+.assist-ocr-warning {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid #f0b34a;
+  border-radius: 8px;
+  background: #fff8e6;
+  color: #7a4d00;
+  line-height: 1.5;
+}
 .assist-ocr-targets {
   margin: 10px 0;
   padding: 8px 10px;

@@ -17,6 +17,8 @@ assist/{kind}.json 모양
 """
 import threading
 
+from PIL import Image
+
 from app.assist import core, ollama
 from app.logger import log_ctx, logger
 from app.pipeline.merge import load_results, table_to_tsv
@@ -128,12 +130,25 @@ def ocr_targets(settings, storage: DocStorage) -> list[dict]:
     targets = []
     for block in sorted(structure["blocks"], key=lambda b: b["order"]):
         block_id = block["block_id"]
+        image_path = storage.block_image(block_id)
         if (block.get("type") not in OCR_BLOCK_TYPES
-                or not storage.block_image(block_id).is_file()
+                or not image_path.is_file()
                 or results.get(block_id) is None
                 or _skip_text_layer(settings, block)):
             continue
-        targets.append({"block_id": block_id, "page": block.get("page"), "type": block.get("type"), "order": block.get("order")})
+        try:
+            with Image.open(image_path) as image:
+                width, height = image.size
+        except OSError:
+            width, height = 0, 0
+        confidence = results[block_id].get("confidence")
+        # 크기만으로 판단하면 짧은 한 줄 블록까지 전부 경고하게 된다.
+        # 원본 crop 이 작고 PaddleOCR 신뢰도도 낮은 텍스트 블록만 미리 알린다.
+        low_resolution = (confidence is not None and confidence < 0.9
+                          and (width < 320 or height < 48))
+        targets.append({"block_id": block_id, "page": block.get("page"), "type": block.get("type"),
+                        "order": block.get("order"), "width": width, "height": height,
+                        "confidence": confidence, "low_resolution": low_resolution})
     return targets
 
 
