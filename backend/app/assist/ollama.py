@@ -107,22 +107,33 @@ def chat(settings, system: str, user: str, json_mode: bool = False) -> str:
     return (res.get("message") or {}).get("content") or ""
 
 
-def shrink_image(image: bytes, max_side: int) -> bytes:
+def shrink_image(image: bytes, max_side: int, upscale_below: int = 0, upscale_target: int = 0) -> bytes:
     """
-    긴 변이 max_side 보다 크면 비율을 유지해 줄인 PNG 를 돌려준다. 작으면 원본 그대로 (0 이면 줄이지 않음).
-    qwen 계열 비전 모델은 이미지 픽셀 수에 비례해 토큰을 써서, 큰 블록은 컨텍스트를 넘기기 때문이다.
+    긴 변이 너무 크면 줄이고, 작은 글자 블록은 설정에 따라 적당히 키운 PNG 를 돌려준다.
+    확대는 디테일을 새로 만들지는 않지만, 비전 모델 입력에서 작은 획이 묻히는 일을 줄이는 데 도움이 된다.
+    max_side 가 0 이면 기존처럼 이미지를 바꾸지 않는다.
     """
     if max_side <= 0:
         return image
-    from PIL import Image
+    from PIL import Image, ImageFilter
 
     try:
         with Image.open(io.BytesIO(image)) as img:
-            if max(img.size) <= max_side:
+            side = max(img.size)
+            if side > max_side:
+                scale = max_side / side
+            elif upscale_below > 0 and upscale_target > 0 and side < upscale_below:
+                # 극소 crop 을 과도하게 키우지 않도록 최대 3배로 제한한다.
+                target = min(upscale_target, max_side, side * 3)
+                if target <= side:
+                    return image
+                scale = target / side
+            else:
                 return image
-            scale = max_side / max(img.size)
             small = img.convert("RGB").resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
                                               Image.LANCZOS)
+            if scale > 1:
+                small = small.filter(ImageFilter.UnsharpMask(radius=1.0, percent=115, threshold=3))
     except OSError:
         return image  # 열 수 없는 이미지면 그대로 보낸다 (판단은 모델·Ollama 에 맡김)
     buf = io.BytesIO()
@@ -137,7 +148,11 @@ def chat_image(settings, system: str, user: str, image: bytes) -> str:
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user,
-             "images": [base64.b64encode(shrink_image(image, settings.AI_OCR_MAX_IMAGE_SIDE)).decode("ascii")]},
+             "images": [base64.b64encode(shrink_image(
+                 image, settings.AI_OCR_MAX_IMAGE_SIDE,
+                 getattr(settings, "AI_OCR_UPSCALE_BELOW", 0),
+                 getattr(settings, "AI_OCR_UPSCALE_TARGET_SIDE", 0),
+             )).decode("ascii")]},
         ],
         "stream": False,
         "think": False,
