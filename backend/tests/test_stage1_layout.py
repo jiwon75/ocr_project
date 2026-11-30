@@ -68,8 +68,10 @@ def test_phone_capture_keeps_tab_names_and_drops_icons():
 
     boxes = {"리뷰 145": [380, 360, 525, 405], "사이즈": [700, 360, 805, 405], "문의": [1020, 360, 1090, 405],
              "AQ": [808, 216, 1012, 295], "OK": [500, 1200, 560, 1250],
-             "<": [57, 227, 110, 295], "Q": [957, 236, 1025, 288]}
-    reads = {"AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.65, 0.99), "<": ("<", 0.99, 0.99), "Q": ("Q", 0.99, 0.99)}
+             "<": [57, 227, 110, 295], "Q": [957, 236, 1025, 288],
+             "heart": [79, 2345, 153, 2418], "4.3천": [79, 2425, 170, 2470], "선물하기": [225, 2425, 365, 2470],
+             "91": [1050, 60, 1120, 105]}
+    reads = {"heart": ("0", 0.16, 0.68), "91": ("91", 0.99, 0.99), "AQ": ("AQ", 0.50, 0.85), "OK": ("OK", 0.65, 0.99), "<": ("<", 0.99, 0.99), "Q": ("Q", 0.99, 0.99)}
 
     class _Eng:
         def detect_text(self, page):
@@ -87,9 +89,10 @@ def test_phone_capture_keeps_tab_names_and_drops_icons():
 
     found = uncovered_text_blocks(_Eng(), np.zeros((2622, 1206, 3), np.uint8), [], "ocr", 0.03)
     bboxes = [b["bbox"] for b in found]
-    for name in ("AQ", "<", "Q"):  # 아이콘은 빠진다
+    for name in ("AQ", "<", "Q", "heart"):  # 아이콘은 빠진다
         assert boxes[name] not in bboxes, name
-    for name in ("리뷰 145", "사이즈", "문의", "OK"):
+    # 나란히 놓인 버튼 이름("4.3천", "선물하기")은 글자 높이보다 멀리 떨어져 있으면 따로 블록이 된다
+    for name in ("리뷰 145", "사이즈", "문의", "OK", "4.3천", "선물하기", "91"):
         assert boxes[name] in bboxes, name
 
 

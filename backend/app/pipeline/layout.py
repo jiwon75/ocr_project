@@ -163,7 +163,8 @@ def _table_from_boxes(boxes: list[list[float]], min_rows: int = 3, min_cols: int
     return [min(b[0] for b in inner), min(b[1] for b in inner), max(b[2] for b in inner), max(b[3] for b in inner)]
 
 
-def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float | None = None) -> list[list[float]]:
+def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float | None = None,
+                 hgap_ratio: float = 2.0) -> list[list[float]]:
     """
     글자 줄 상자들을 문단 상자로 묶는다.
       1) 같은 높이에서 가로로 가까운(글자 높이 2배 이내) 상자끼리 한 줄로
@@ -177,7 +178,7 @@ def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float
         h = b[3] - b[1]
         for g in groups:
             same_line = min(b[3], g[3]) - max(b[1], g[1]) > 0.5 * min(h, g[3] - g[1])
-            near = b[0] - g[2] < 2 * h and g[0] - b[2] < 2 * h
+            near = b[0] - g[2] < hgap_ratio * h and g[0] - b[2] < hgap_ratio * h
             if same_line and near:
                 g[:] = [min(g[0], b[0]), min(g[1], b[1]), max(g[2], b[2]), max(g[3], b[3])]
                 break
@@ -204,7 +205,7 @@ def _group_boxes(boxes: list[list[float]], vgap_ratio: float, line_height: float
     return groups
 
 
-_HANGUL_OR_DIGIT_RE = re.compile(r"[가-힣0-9]")
+_HANGUL_RE = re.compile(r"[가-힣]")
 
 
 def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list[list[float]]:
@@ -213,6 +214,7 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
     (실제 사례: 쇼핑앱 캡처의 "<"·홈·검색 아이콘이 "<", "A", "Q" 로 읽혀 블록이 됐다)
     짧은 상자만 읽어 본다. 아이콘으로 보는 경우:
       - 기호만 읽힘("<", "#", ">")
+      - 숫자 1~2 글자인데 한국어 모델이 거의 못 읽음(하트 아이콘 "0")
       - 한글·숫자 없이 1~2 글자로 읽혔고, 한국어 모델이 거의 못 읽었거나(신뢰도 0.6 미만)
         상자가 글자 수에 비해 넓다(글자 하나 폭이 높이의 0.8배 이상 — 돋보기 "Q", 집 "A" 처럼 아이콘은 꽉 찬 정사각형)
         "OK" 처럼 진짜 짧은 영문은 한국어 모델도 읽고 상자가 좁아 남는다
@@ -233,10 +235,15 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
         r = next(it)
         cands = r.get("candidates") or {}
         text = re.sub(r"\s", "", r.get("text") or "")
-        if "ko" not in cands or not text or len(text) > 2 or _HANGUL_OR_DIGIT_RE.search(text):
+        if "ko" not in cands or not text or len(text) > 2 or _HANGUL_RE.search(text):
+            continue
+        unsure = cands["ko"].get("confidence", 0) < 0.6
+        if re.search(r"[0-9]", text):
+            # 숫자는 한국어 모델도 잘 읽는다. 한국어 모델이 거의 못 읽은 숫자만 아이콘이다 (하트 아이콘이 "0" 으로 읽혔다)
+            if unsure:
+                icons.add(id(b))
             continue
         symbols_only = not re.search(r"[A-Za-z]", text)
-        unsure = cands["ko"].get("confidence", 0) < 0.6
         square = (b[2] - b[0]) >= 0.8 * len(text) * (b[3] - b[1])
         if symbols_only or unsure or square:
             icons.add(id(b))
@@ -277,9 +284,9 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         # 작은 글자로 버려졌다 (실제 사례: 1206×2622 쇼핑앱 캡처). 가로로 긴 영상 화면은 예전과 같다(짧은 변 = 높이)
         min_h = min(page_rgb.shape[:2]) * min_height_ratio
         tall = [b for b in loose if b[3] - b[1] >= min_h]
-        groups = [g for g in _group_boxes(loose, 0.6) if any(_inside(b, g) for b in tall)]
+        groups = [g for g in _group_boxes(loose, 0.6, hgap_ratio=1.0) if any(_inside(b, g) for b in tall)]
     else:
-        groups = _group_boxes(loose, 0.6)
+        groups = _group_boxes(loose, 0.6, hgap_ratio=1.0)
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}
