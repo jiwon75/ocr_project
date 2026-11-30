@@ -85,7 +85,11 @@ export const api = {
   /** 지금 서버가 쓰는 OCR·LLM 모델 이름 (.env 와 기본값이 합쳐진 실제 값) */
   models: () => request('/models'),
   assist: (docId) => request(`/documents/${docId}/assist`),
-  startAssist: (docId, kind) => request(`/documents/${docId}/assist/${kind}`, { method: 'POST' }),
+  ocrTargets: (docId) => request(`/documents/${docId}/assist/ocr/targets`),
+  startAssist: (docId, kind, blockIds) => request(`/documents/${docId}/assist/${kind}`, {
+    method: 'POST',
+    ...(kind === 'ocr' ? { body: JSON.stringify({ block_ids: blockIds }) } : {}),
+  }),
   applyCorrections: (docId, sids) =>
     request(`/documents/${docId}/assist/corrections/apply`, { method: 'POST', body: JSON.stringify({ sids }) }),
   applyOcr: (docId, blockIds) =>

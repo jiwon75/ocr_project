@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from app.api.documents import _ensure_editable, _file_row, _job, _storage
 from app.assist import jobs, ollama
-from app.models.schemas import ApplyCorrectionsRequest, ApplyOcrRequest
+from app.models.schemas import ApplyCorrectionsRequest, ApplyOcrRequest, StartOcrRequest
 from app.pipeline import runner
 
 router = APIRouter()
@@ -27,6 +27,12 @@ def assist_status(request: Request):
 def get_assist(request: Request, doc_id: str):
     storage = _storage(request, doc_id)
     return {kind: jobs.read_job(storage, kind) for kind in jobs.KINDS}
+
+
+@router.get("/documents/{doc_id}/assist/ocr/targets")
+def get_ocr_targets(request: Request, doc_id: str):
+    storage = _storage(request, doc_id)
+    return {"targets": jobs.ocr_targets(request.app.state.settings, storage)}
 
 
 @router.post("/documents/{doc_id}/assist/corrections/apply")
@@ -53,7 +59,7 @@ def apply_ocr(request: Request, doc_id: str, body: ApplyOcrRequest):
 
 
 @router.post("/documents/{doc_id}/assist/{kind}", status_code=202)
-def start_assist(request: Request, doc_id: str, kind: str):
+def start_assist(request: Request, doc_id: str, kind: str, body: StartOcrRequest | None = None):
     settings = request.app.state.settings
     if kind not in jobs.KINDS:
         raise HTTPException(404, "summary, corrections 또는 ocr 만 가능합니다.")
@@ -68,6 +74,14 @@ def start_assist(request: Request, doc_id: str, kind: str):
     if kind != "ocr" and not info["model_available"]:
         raise HTTPException(409, info["message"])
     row = _file_row(request, doc_id)
-    if not jobs.start(settings, storage, row["file_name"], kind):
+    block_ids = None
+    if kind == "ocr":
+        if body is None:
+            raise HTTPException(422, "AI OCR 로 보낼 블록을 선택해 주세요.")
+        eligible_ids = {item["block_id"] for item in jobs.ocr_targets(settings, storage)}
+        if not set(body.block_ids).issubset(eligible_ids):
+            raise HTTPException(422, "선택한 블록 중 AI OCR 을 보낼 수 없는 블록이 있습니다. 목록을 새로고침해 주세요.")
+        block_ids = list(dict.fromkeys(body.block_ids))
+    if not jobs.start(settings, storage, row["file_name"], kind, block_ids):
         raise HTTPException(409, "이미 실행 중입니다. 잠시 기다려 주세요.")
     return jobs.read_job(storage, kind)

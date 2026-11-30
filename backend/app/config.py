@@ -128,11 +128,11 @@ class Settings(BaseSettings):
     # (이전 메모: RTX 2060 6GB PC 에서는 gemma4:e4b 가 한국어 품질·속도가 가장 나았음)
     # 맥에서는 Ollama 기본 gemma4 가 JSON 모드를 지원하지 않아 교정이 실패한다 → 맥은 .env 에 GGUF 버전을 적는다
     # (예: hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M)
-    OLLAMA_MODEL: str = "gemma4:e2b"
+    OLLAMA_MODEL: str = "qwen3.5:4b"
     # AI OCR(블록 이미지 다시 읽기)에만 쓸 비전 모델. 비워 두면 OLLAMA_MODEL 을 같이 쓴다 (지금까지와 같은 동작).
     # 요약·교정은 글 잘 쓰는 모델(OLLAMA_MODEL), 이미지 읽기는 이미지 전용으로 학습된 모델(예: qwen3-vl:4b)로 나눠 보기 위한 설정.
     # 저사양 PC 에서는 두 모델을 번갈아 쓸 때마다 메모리에 다시 올리느라 1~3분 걸릴 수 있다
-    OLLAMA_VISION_MODEL: str = ""
+    OLLAMA_VISION_MODEL: str = "gemma4:e2b"
     # AI OCR 에서 디지털 PDF 텍스트 레이어 블록(source=text-layer)을 빼고 보낼지.
     # 이 블록은 PDF 안의 글자를 그대로 꺼낸 것이라 이미 정확하다. 비교 문서 측정(2026-11-29)에서
     # AI 가 다시 읽으면 디지털 PDF 오류율이 0% → 0.6~1% 로 오히려 늘었고, 블록마다 약 4초씩 시간만 든다.
