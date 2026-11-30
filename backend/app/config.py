@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     MAX_PAGES: int = 20
 
     # ---- 처리 시간 / 워커 ----
-    PROCESS_TIMEOUT_SEC: int = 30  # 파일 하나(1~3단계 전체)의 처리 시간 제한
+    PROCESS_TIMEOUT_SEC: int = 200  # 파일 하나(1~3단계 전체)의 처리 시간 제한
     WORKER_COUNT: int = 1  # 동시에 처리할 파일 수. 워커마다 모델을 따로 불러오므로 메모리를 그만큼 더 쓴다
     WORKER_START_TIMEOUT_SEC: int = 600  # 워커가 모델을 불러오는 데 기다려 줄 최대 시간(첫 실행은 모델 다운로드 포함)
 
