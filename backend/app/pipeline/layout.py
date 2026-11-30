@@ -389,6 +389,60 @@ def split_side_by_side_images(blocks: list[dict], page_rgb: np.ndarray, image_re
     return out
 
 
+def _ocr_region(engines, crop: np.ndarray, language: str) -> list[dict]:
+    """crop 의 글자 줄을 찾아 읽는다 (crop 좌표). 2단계 ocr_lines 와 같은 방법."""
+    from app.pipeline.processors.common import clean_line, drop_duplicate_lines, sort_lines
+
+    h, w = crop.shape[:2]
+    images, kept = [], []
+    for x1, y1, x2, y2 in engines.detect_text(crop):
+        x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), min(w, int(round(x2))), min(h, int(round(y2)))
+        if x2 - x1 >= 2 and y2 - y1 >= 2:
+            images.append(crop[y1:y2, x1:x2])
+            kept.append([x1, y1, x2, y2])
+    if not images:
+        return []
+    recs = engines.recognize(images, language)
+    return sort_lines(drop_duplicate_lines([clean_line({**r, "box": b}) for r, b in zip(recs, kept)]))
+
+
+def split_chart_infographics(engines, page_rgb: np.ndarray, blocks: list[dict], language: str, threshold: float) -> list[dict]:
+    """
+    그래프 여러 개를 모아 그린 그림(레이아웃 모델이 chart 하나로 잡은 블록)을 그래프마다 블록으로 나눈다.
+    그래프 블록에는 값 표(chart_table)를 미리 만들어 두고, 제목·설명·범례 글자는 글 블록으로 둔다 (charts.py).
+    그래프가 2개 미만이면 지금처럼 그림 하나로 둔다.
+    """
+    from app.pipeline.charts import parse_infographic
+
+    out = []
+    for b in blocks:
+        if b["type"] != "image" or b.get("label") != "chart":
+            out.append(b)
+            continue
+        x0, y0, x1, y1 = (int(round(v)) for v in b["bbox"])
+        crop = page_rgb[y0:y1, x0:x1]
+        parts = parse_infographic(_ocr_region(engines, crop, language), crop, threshold) if crop.size else None
+        if not parts:
+            out.append(b)
+            continue
+        h, w = page_rgb.shape[:2]
+
+        def page_box(bb):
+            return [round(max(0.0, bb[0] + x0), 1), round(max(0.0, bb[1] + y0), 1),
+                    round(min(float(w), bb[2] + x0), 1), round(min(float(h), bb[3] + y0), 1)]
+
+        for p in parts:
+            if p["kind"] != "text":
+                out.append({**b, "bbox": page_box(p["bbox"]), "chart_kind": p["kind"], "chart_table": p["table"],
+                            "split_from": b["bbox"]})
+        texts = [p["bbox"] for p in parts if p["kind"] == "text"]
+        if texts:
+            for g in _group_boxes(texts, 0.6, _median_height(texts)):
+                out.append({"type": "text", "label": "chart_text", "score": None, "bbox": page_box(g),
+                            "source": b["source"], "split_from": b["bbox"]})
+    return out
+
+
 def drop_duplicate_tables(blocks: list[dict]) -> list[dict]:
     """
     같은 표를 레이아웃 모델이 두 번 잡아 한 표 블록이 다른 표 블록을 거의 다 품은 경우, 점수가 낮은 쪽을 뺀다.
@@ -468,7 +522,8 @@ def absorb_diagram_text(blocks: list[dict]) -> list[dict]:
 
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
                        sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
-                       image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0) -> list[dict]:
+                       image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0,
+                       chart_split: dict | None = None) -> list[dict]:
     """
     페이지 하나의 블록을 찾아 읽기 순서로 정렬해 돌려준다.
     블록을 하나도 못 찾으면 페이지 전체를 text 블록 하나로 둔다.
@@ -493,6 +548,8 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
             }
         )
     blocks = split_side_by_side_images(blocks, page_rgb, image_rects, image_split_min_gap_px)
+    if chart_split:
+        blocks = split_chart_infographics(engines, page_rgb, blocks, chart_split["language"], chart_split["threshold"])
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
     blocks = drop_duplicate_tables(blocks)
@@ -532,7 +589,8 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
 
 
 def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, sweep_uncovered: bool = False,
-               sweep_min_height_ratio: float = 0.0, image_split_min_gap_px: int = 0) -> dict:
+               sweep_min_height_ratio: float = 0.0, image_split_min_gap_px: int = 0,
+               chart_threshold: float | None = None) -> dict:
     """
     받는 값: 전처리 결과, 저장소, 엔진, {"doc_id", "file_name", "language"}, 블록 밖 글자 다시 찾기 여부
     돌려주는 값: structure dict (structure.json 에도 저장됨)
@@ -551,7 +609,9 @@ def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, swe
                 image_rects = pdf_image_rects(pdf_path, page["page"], page["scale"])
             pages_blocks.append((page["page"], detect_page_blocks(engines, page_rgb, page, sweep_uncovered, sweep_min_height_ratio,
                                                                   pdf_path if page.get("text_layer") else None,
-                                                                  image_rects, image_split_min_gap_px)))
+                                                                  image_rects, image_split_min_gap_px,
+                                                                  {"language": doc_meta["language"], "threshold": chart_threshold}
+                                                                  if chart_threshold is not None else None)))
         blocks = assign_block_ids(pages_blocks)
 
     structure = {

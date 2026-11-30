@@ -131,7 +131,9 @@ def render_block(block: dict, result: dict | None, fmt: str) -> str:
         if chart:
             # 막대 차트는 그림 아래에 값 표를 붙인다 (processors/image.py chart_to_table)
             body = table_to_markdown(block_id, chart) if fmt == "md" else table_to_tsv(block_id, chart)
-            return f"{marker}\n\n{body}"
+            # 원그래프 질문 같은 그래프 제목은 표 위에 쓴다 (charts.py)
+            before = [_piece_text(block_id, p, "제목") for p in chart.get("head_text") or []]
+            return "\n\n".join(s for s in [marker] + before + [body] if s)
         return marker
 
     # [규칙 2] 처리 결과가 없거나(pending) 실패면 내용을 채우지 않고 실패 표시만 한다
