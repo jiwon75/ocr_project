@@ -516,7 +516,40 @@ def test_ruled_grid_nested_table_without_side_borders():
     g = ruled_grid(img, sort_lines(lines))
     assert g is not None and (g["n_rows"], g["n_cols"]) == (3, 2) and not g["head"] and not g["tail"]
     mid = next(c for c in g["cells"] if c["row"] == 1 and c["col"] == 1)
-    assert mid["sub_tables"] == [{"n_rows": 2, "n_cols": 3, "rows": [["학번", "이름", "과목"], ["1001", "민수", "통계"]]}]
+    assert mid["sub_tables"] == [{"n_rows": 2, "n_cols": 3, "rows": [["학번", "이름", "과목"], ["1001", "민수", "통계"]],
+                                  "text": "학번 | 이름 | 과목\n1001 | 민수 | 통계"}]
     assert [l["text"] for l in sort_lines(mid["_lines"])] == ["ex) 학생+수강", "학번 | 이름 | 과목", "1001 | 민수 | 통계", "데이터 불일치가 발생"]
     last = next(c for c in g["cells"] if c["row"] == 2 and c["col"] == 0)
     assert [l["text"] for l in last["_lines"]] == ["삭제 이상"]
+
+
+def test_entity_boxes_in_cell_become_sub_tables():
+    """SQLD 요약노트 10쪽 "IE 표기법 / 바커 표기법": 칸 안의 개체 상자를 칸 안의 작은 표로 남긴다."""
+    import numpy as np
+    from app.pipeline.processors.table import nest_boxes
+
+    img = np.full((360, 600, 3), 255, np.uint8)
+    # IE 상자: 위 칸(회색 배경) / 칸막이 / 아래 칸(연회색 배경)
+    img[80:180, 167:295] = 240
+    img[81:120, 168:294] = 190
+    img[120, 167:295] = 100
+    img[80, 167:295] = img[180, 167:295] = 100
+    img[80:181, 167] = img[80:181, 294] = 100
+    # 바커 상자: 칸막이 없는 상자
+    img[243, 170:338] = img[351, 170:338] = 30
+    img[248:347, 166] = img[248:347, 341] = 30
+
+    def line(t, box):
+        return {"text": t, "box": box, "confidence": None}
+
+    ie = [line("NULL 허용 여부를 알 수 없음", [172, 24, 410, 51]), line("주문", [172, 54, 199, 74]),
+          line("주문번호", [187, 92, 241, 112]), line("주문금액", [187, 131, 241, 152]), line("주문최소금액", [187, 152, 269, 172])]
+    barker = [line("속성 앞 동그라미가 NULL 허용 속성을 의미", [172, 204, 525, 231]), line("주문", [193, 258, 219, 278]),
+              line("□ # 주문번호", [193, 278, 274, 298]), line("□ ○ 주문금액", [193, 298, 277, 318]),
+              line("□ ○ 주문최소금액", [193, 318, 304, 338])]
+    cells = [{"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "box": [152, 0, 600, 190], "_lines": ie},
+             {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "box": [152, 190, 600, 360], "_lines": barker}]
+    nest_boxes(cells, img)
+    assert cells[0]["sub_tables"][0]["rows"] == [["주문"], ["주문번호"], ["주문금액\n주문최소금액"]]
+    assert cells[1]["sub_tables"][0]["rows"] == [["주문\n□ # 주문번호\n□ ○ 주문금액\n□ ○ 주문최소금액"]]
+    assert cells[1]["sub_tables"][0]["text"].startswith("주문\n")  # 칸 설명 글은 상자에 넣지 않는다

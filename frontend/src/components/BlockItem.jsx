@@ -15,15 +15,14 @@ const failMark = (blockId, where) => `[추출 실패: ${blockId} ${where}]`
 const pieceText = (blockId, piece, where) => (piece.status === 'failed' ? failMark(blockId, where) : piece.text ?? '')
 
 /**
- * 표 블록 결과(result.table)를 HTML 표로 그린다. 병합 칸(rowspan/colspan)도 그대로 살린다.
- * 표 제목(caption)은 표 위에, 칸 밖 글자(자막 등, outside_text)는 표 아래에 둔다 — 다운로드 결과와 같은 순서.
- */
-/**
  * 칸 안에 작은 표(표 안의 표)가 있으면 그 부분을 안쪽 표로 그린다.
- * 칸 글자에는 안쪽 표 행이 "학번 | 이름 | ..." 한 줄씩 들어 있으므로, 첫 행과 같은 줄부터 행 수만큼을 표로 바꾼다.
+ * 칸 글자 중 안쪽 표가 차지하는 줄들(sub_table.text)을 찾아 그 자리를 표로 바꾼다.
+ * (여러 열 표는 행마다 "학번 | 이름 | ..." 한 줄, 개체 상자 같은 한 열 표는 줄 그대로)
  */
 function cellWithSubTables(c) {
   const lines = (c.text ?? '').split('\n')
+  // 안쪽 표가 칸 글자에서 차지하는 줄들 (예전 결과는 text 가 없어 행마다 "a | b" 한 줄)
+  const spans = c.sub_tables.map((t) => (t.text ?? t.rows.map((r) => r.join(' | ')).join('\n')).split('\n'))
   const out = []
   let text = []
   const flush = () => {
@@ -31,31 +30,36 @@ function cellWithSubTables(c) {
     text = []
   }
   for (let i = 0; i < lines.length; i++) {
-    const sub = c.sub_tables.find((t) => t.rows?.[0]?.join(' | ') === lines[i])
-    if (!sub) {
+    const k = spans.findIndex((sp) => sp.every((l, j) => lines[i + j] === l))
+    if (k < 0) {
       text.push(lines[i])
       continue
     }
     flush()
+    const sub = c.sub_tables[k]
     out.push(
       <table key={`s${out.length}`} className="sub-table">
         <tbody>
           {sub.rows.map((row, r) => (
             <tr key={r}>
-              {row.map((v, k) => (
-                <td key={k}>{v}</td>
+              {row.map((v, j) => (
+                <td key={j}>{v}</td>
               ))}
             </tr>
           ))}
         </tbody>
       </table>,
     )
-    i += sub.rows.length - 1
+    i += spans[k].length - 1
   }
   flush()
   return out
 }
 
+/**
+ * 표 블록 결과(result.table)를 HTML 표로 그린다. 병합 칸(rowspan/colspan)도 그대로 살린다.
+ * 표 제목(caption)은 표 위에, 칸 밖 글자(자막 등, outside_text)는 표 아래에 둔다 — 다운로드 결과와 같은 순서.
+ */
 function TableView({ blockId, result }) {
   const { n_rows: nRows, cells, caption } = result.table
   // 표 위 글자(제목·배너). 예전 결과는 caption 한 조각만 있다

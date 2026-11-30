@@ -281,10 +281,123 @@ def _nest_sub_tables(cell: dict, mask: np.ndarray) -> None:
                          "box": [min(l["box"][0] for l in row_lines), min(l["box"][1] for l in row_lines),
                                  max(l["box"][2] for l in row_lines), max(l["box"][3] for l in row_lines)],
                          "sub_table_row": True})
-        subs.append({"n_rows": len(table_rows), "n_cols": len(spans), "rows": table_rows})
+        subs.append({"n_rows": len(table_rows), "n_cols": len(spans), "rows": table_rows,
+                     "text": "\n".join(" | ".join(r) for r in table_rows)})
     if subs:
         cell["_lines"] = keep
         cell["sub_tables"] = subs
+
+
+def _vertical_edges(ink: np.ndarray, min_len: int) -> list[tuple[float, int, int]]:
+    """세로로 min_len 이상 이어진 진한 선 (x, 위, 아래). 붙어 있는 몇 픽셀 폭의 선은 하나로 합친다."""
+    edges = []
+    for x in range(ink.shape[1]):
+        col = ink[:, x]
+        y = 0
+        while y < len(col):
+            if not col[y]:
+                y += 1
+                continue
+            start = y
+            while y < len(col) and col[y]:
+                y += 1
+            if y - start >= min_len:
+                edges.append([x, x, start, y - 1])
+    merged: list[list] = []
+    for e in edges:
+        m = next((m for m in merged if e[0] - m[1] <= 2 and abs(e[2] - m[2]) <= 4 and abs(e[3] - m[3]) <= 4), None)
+        if m:
+            m[1] = e[0]
+        else:
+            merged.append(e)
+    return [((a + b) / 2, y0, y1) for a, b, y0, y1 in merged]
+
+
+def find_boxes(crop: np.ndarray, line_h: float) -> list[list[float]]:
+    """
+    그림 속 테두리 상자(네모·둥근 네모)를 찾는다. 높이가 비슷한 세로 선 두 개를 짝지어 왼쪽·오른쪽 테두리로 보고,
+    그 사이 위·아래에 가로 테두리가 있어야 상자로 인정한다. 다른 상자 안에 들어간 상자는 뺀다(가장 바깥만).
+    """
+    if crop is None or crop.ndim != 3 or line_h <= 0:
+        return []
+    gray = crop[:, :, :3].astype(int).mean(axis=2)
+    ink = gray < 170
+    edges = _vertical_edges(ink, int(1.5 * line_h))
+    boxes = []
+    for i, (xa, ya0, ya1) in enumerate(edges):
+        for xb, yb0, yb1 in edges[i + 1:]:
+            if xb - xa < 3 * line_h or abs(ya0 - yb0) > 6 or abs(ya1 - yb1) > 6:
+                continue
+            x0, x1 = int(xa + 0.2 * (xb - xa)), int(xb - 0.2 * (xb - xa))
+
+            def border(rows):
+                return next((y for y in rows if 0 <= y < ink.shape[0] and ink[y, x0:x1].mean() >= 0.8), None)
+
+            top = border(range(min(ya0, yb0), min(ya0, yb0) - 25, -1))
+            bottom = border(range(max(ya1, yb1), max(ya1, yb1) + 25))
+            if top is not None and bottom is not None:
+                boxes.append([xa, float(top), xb, float(bottom)])
+    return [b for b in boxes if not any(o is not b and o[0] <= b[0] and o[1] <= b[1] and o[2] >= b[2] and o[3] >= b[3]
+                                        for o in boxes)]
+
+
+def _box_sections(crop: np.ndarray, box: list[float], lines: list[dict]) -> list[float]:
+    """상자 안을 가로 칸막이 선이나 배경색이 바뀌는 곳으로 나눈 경계 y 목록. 배경색은 글자가 없는 픽셀로만 잰다."""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    a, b = x0 + 4, x1 - 3
+    region = crop[y0 + 2:y1 - 1, a:b, :3].astype(int).mean(axis=2)
+    if region.size == 0:
+        return []
+    text = np.zeros(region.shape, bool)
+    for l in lines:
+        lx0, ly0, lx1, ly1 = (int(v) for v in l["box"])
+        text[max(0, ly0 - y0 - 2):max(0, ly1 - y0 - 2), max(0, lx0 - a):max(0, lx1 - a)] = True
+    line_rows = (region < 170).mean(axis=1) >= 0.8
+    med = np.array([np.median(r[~t]) if (~t).any() else np.median(r) for r, t in zip(region, text)])
+    change = np.abs(np.diff(med, prepend=med[0])) > 12
+    return [y0 + 2 + y for y in _runs((line_rows | change).astype(float), 1.0, merge_px=3)]
+
+
+def nest_boxes(cells: list[dict], crop: np.ndarray) -> None:
+    """
+    칸 안의 테두리 상자를 칸 안의 작은 표(cell["sub_tables"])로 만든다. 칸 글자는 그대로 둔다.
+    실제 사례: SQLD 요약노트 10쪽 "IE 표기법 / 바커 표기법" 표 — 칸 안의 개체 상자("주문" / 주문번호 / 주문금액·주문최소금액)가
+    글 줄로만 나와 상자 모양(머리칸·칸막이)이 사라졌다.
+      - 상자 바로 위에 붙은 한 줄(개체 이름 "주문")은 머리 행으로 넣는다
+      - 상자 안은 칸막이 선이나 배경색이 바뀌는 곳으로 행을 나눈다 (칸막이가 없으면 한 행)
+      - 칸의 글자 전부를 품은 상자는 칸 테두리 자체일 수 있어 건드리지 않는다. 이미 안쪽 표를 찾은 칸도 건드리지 않는다
+    """
+    all_lines = [l for c in cells for l in c.get("_lines", [])]
+    if crop is None or not all_lines:
+        return
+    line_h = float(np.median([l["box"][3] - l["box"][1] for l in all_lines]))
+    for box in find_boxes(crop, line_h):
+        inside = [l for l in all_lines if _inside_box(l["box"], box)]
+        cell = next((c for c in cells if inside and all(l in c["_lines"] for l in inside)), None)
+        if cell is None or len(inside) < 2 or cell.get("sub_tables") or len(inside) == len(cell["_lines"]):
+            continue
+        inside = sort_lines(inside)
+        if len({l["row"] for l in inside}) != len(inside):
+            continue  # 나란한 줄이 있으면(여러 열) 여기서 다루지 않는다
+        bounds = [box[1]] + _box_sections(crop, box, inside) + [box[3]]
+        rows = []
+        for a, b in zip(bounds, bounds[1:]):
+            part = [l["text"] for l in inside if a <= (l["box"][1] + l["box"][3]) / 2 < b]
+            if part:
+                rows.append(["\n".join(part)])
+        above = [l for l in cell["_lines"] if l not in inside and l["box"][3] <= box[1] + 2
+                 and box[1] - l["box"][3] <= line_h and box[0] - line_h <= l["box"][0] <= box[0] + 2 * line_h
+                 and l["box"][2] <= box[2]]  # 상자보다 넓은 줄은 칸의 설명 글이다
+        head = max(above, key=lambda l: l["box"][3]) if above else None
+        if head is not None:
+            rows.insert(0, [head["text"]])
+        texts = ([head["text"]] if head is not None else []) + [l["text"] for l in inside]
+        cell["sub_tables"] = [{"n_rows": len(rows), "n_cols": 1, "rows": rows, "text": "\n".join(texts)}]
+
+
+def _inside_box(b: list[float], box: list[float]) -> bool:
+    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    return box[0] <= cx <= box[2] and box[1] <= cy <= box[3]
 
 
 def ruled_grid(crop: np.ndarray, lines: list[dict]) -> dict | None:
@@ -527,6 +640,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
     # 표 칸은 글자가 짧고 머리칸에 꾸밈 글꼴이 많아 점수가 낮게 나온다. 그래서 칸 판정 기준만 따로 둔다
     cell_threshold = ctx.settings.TABLE_CELL_CONFIDENCE_THRESHOLD
     failed_cells = 0
+    # 칸 안에 테두리 상자(개체 상자 그림 등)가 있으면 칸 안의 작은 표로 남긴다
+    nest_boxes(cells, crop)
     heads = header_rows(cells, n_rows)  # 칸 줄(_lines)을 꺼내기 전에 정한다
     for cell in cells:
         cell_lines = sort_lines(cell.pop("_lines"))
