@@ -187,3 +187,25 @@ def test_text_layer_spaces_from_letter_gaps(tmp_path):
     doc.save(tmp_path / "t.pdf")
     lines = pdf_words_in_bbox(tmp_path / "t.pdf", 1, [0, 0, 400, 200], 1.0)
     assert [l["text"] for l in lines] == ["ABC DEF"]
+
+
+def test_text_hidden_under_opaque_picture_is_skipped(tmp_path):
+    """SQLD 요약노트 3쪽: 표 그림 뒤에 숨은 예전 안내문 글자가 블록으로 나왔다. 불투명한 큰 그림에 덮인 글자는 뺀다.
+    투명 부분이 있는 그림(테두리 상자 PNG) 안의 글자는 보이므로 그대로 둔다."""
+    import pymupdf
+    from app.pipeline.preprocess import pdf_words_in_bbox
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_text((20, 50), "visible", fontsize=12)
+    page.insert_text((20, 150), "hidden", fontsize=12)
+    page.insert_text((220, 150), "framed", fontsize=12)
+    opaque = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 0)
+    opaque.clear_with(255)
+    page.insert_image(pymupdf.Rect(10, 100, 110, 200), pixmap=opaque)  # 글자 위에 덮는 불투명 그림
+    clear = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 1)  # 투명 그림
+    clear.clear_with(0)
+    page.insert_image(pymupdf.Rect(210, 100, 310, 200), pixmap=clear)
+    doc.save(tmp_path / "t.pdf")
+    texts = [l["text"] for l in pdf_words_in_bbox(tmp_path / "t.pdf", 1, [0, 0, 400, 300], 1.0)]
+    assert "visible" in texts and "framed" in texts and "hidden" not in texts

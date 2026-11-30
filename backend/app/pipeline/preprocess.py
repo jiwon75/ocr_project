@@ -97,13 +97,49 @@ def _from_pdf(file_path: Path, storage: DocStorage, settings: Settings) -> dict:
 GAP_SPACE_RATIO = 0.12
 
 
+def _hidden_text_rects(page) -> list[list[float]]:
+    """
+    나중에 그려진 큰 그림에 덮여 화면에는 안 보이는 글자 위치 목록.
+    (실제 사례: SQLD 요약노트 3쪽 — 표 그림 뒤에 예전 안내문 "이 <정처기 실기 요약노트 ...>" 가 글자로 남아 있어,
+     화면에 없는 글이 별도 블록 p3-b011 로 나왔다)
+    """
+    log = page.get_bboxlog()
+    # 투명 부분이 있는 그림(PNG 테두리 상자 등, smask 가 있는 그림)은 뒤 글자가 비쳐 보이므로 가리는 그림으로 보지 않는다
+    # (같은 PDF 4쪽 "Baker 표기법" 의 "과목 / #과목명" 은 테두리 그림 안에 보이는 글자다)
+    smask = {x[0]: x[1] for x in page.get_images(full=True)}
+    opaque = [i["bbox"] for i in page.get_image_info(xrefs=True) if i.get("xref") and not smask.get(i["xref"])]
+
+    def is_opaque(r):
+        return any(all(abs(a - b) <= 1.0 for a, b in zip(r, o)) for o in opaque)
+
+    images = [(i, r) for i, (kind, r) in enumerate(log) if kind == "fill-image" and is_opaque(r)]
+    hidden = []
+    for i, (kind, r) in enumerate(log):
+        if "text" not in kind:
+            continue
+        h = max(r[3] - r[1], 1.0)
+        cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+        for j, im in images:
+            if j > i and min(im[2] - im[0], im[3] - im[1]) >= 3 * h and im[0] <= cx <= im[2] and im[1] <= cy <= im[3]:
+                hidden.append(list(r))
+                break
+    return hidden
+
+
 def _words_with_gap_spaces(page) -> list[tuple]:
     """
     page.get_text("words") 와 같은 모양의 단어 목록을 글자 단위 정보(rawdict)로 만든다.
     공백 문자로 나누는 것에 더해, 공백 문자 없이 글자 사이를 벌려 띄어 쓴 곳도 나눈다.
+    나중에 그려진 큰 그림에 덮여 화면에 안 보이는 글자는 뺀다 (_hidden_text_rects).
     (실제 사례: SQLD 요약노트 목차가 PDF 에 "데이터모델링의이해" 처럼 공백 없이 저장돼 있었는데,
      글자 위치로는 "데이터 모델링의 이해" 로 띄어져 있었다)
     """
+    hidden = _hidden_text_rects(page)
+
+    def is_hidden(box):
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in hidden)
+
     words = []
     for b_no, block in enumerate(page.get_text("rawdict")["blocks"]):
         for l_no, line in enumerate(block.get("lines", [])):
@@ -112,7 +148,7 @@ def _words_with_gap_spaces(page) -> list[tuple]:
             for span in line["spans"]:
                 for ch in span["chars"]:
                     c, box = ch["c"], ch["bbox"]
-                    if c.isspace():
+                    if c.isspace() or is_hidden(box):
                         if current:
                             pieces.append(current)
                         current, prev = [], None
