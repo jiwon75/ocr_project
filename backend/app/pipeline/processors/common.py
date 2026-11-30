@@ -183,7 +183,9 @@ def read_lines(ctx: ProcessContext, block: dict, crop: np.ndarray, offset: tuple
             for l in lines:
                 x1, y1, x2, y2 = l["box"]
                 l["box"] = [x1 - ox, y1 - oy, x2 - ox, y2 - oy]
-            return lines, "text-layer"
+            # PDF 는 같은 높이의 글자도 따로 저장할 때가 있어서(목차 "1." 과 "데이터모델링의이해") OCR 줄과 똑같이
+            # 행 번호를 붙인다. 그래야 같은 행 조각이 한 줄로 이어진다 (SQLD 요약노트 2쪽 목차에서 "1." 만 한 줄로 떨어졌다)
+            return sort_lines(lines), "text-layer"
     return ocr_lines(ctx, crop), "ocr"
 
 

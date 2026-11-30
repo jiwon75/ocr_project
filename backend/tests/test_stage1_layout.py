@@ -250,3 +250,13 @@ def test_missed_text_band_is_reread():
     filled = crop.copy()
     filled[95:145, 20:250] = (60, 60, 60)  # 색칠된 상자 = 글자 아님
     assert _ink_bands(filled, [(30, 75)], 10) == []
+
+
+def test_text_layer_pieces_on_same_row_join():
+    """SQLD 요약노트 2쪽 목차: PDF 에 "1." 과 "데이터모델링의이해" 가 따로 저장돼 두 줄로 나왔다. 같은 높이면 한 줄."""
+    from app.pipeline.processors.common import join_lines, sort_lines
+
+    lines = [{"text": "1.", "confidence": None, "box": [153.7, 811.5, 177.2, 864.7]},
+             {"text": "데이터모델링의이해", "confidence": None, "box": [228.7, 811.5, 578.0, 864.7]},
+             {"text": "1-1. 데이터모델링의이해…… 4", "confidence": None, "box": [153.7, 891.4, 1303.7, 944.7]}]
+    assert join_lines(sort_lines(lines)) == "1. 데이터모델링의이해\n1-1. 데이터모델링의이해…… 4"
