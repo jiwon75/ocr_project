@@ -389,6 +389,25 @@ def split_side_by_side_images(blocks: list[dict], page_rgb: np.ndarray, image_re
     return out
 
 
+def drop_duplicate_tables(blocks: list[dict]) -> list[dict]:
+    """
+    같은 표를 레이아웃 모델이 두 번 잡아 한 표 블록이 다른 표 블록을 거의 다 품은 경우, 점수가 낮은 쪽을 뺀다.
+    실제 사례: SQLD 요약노트 10쪽 "이름 | 잔액 | 대출" 표를 표 하나(점수 0.72)와, 옆 SQL 상자까지 넓게 품은 표(0.64)로
+    두 번 잡아 같은 표가 두 번 나왔고, 넓은 쪽은 SQL 글자가 열로 섞여 표가 깨졌다.
+    넓은 쪽을 빼면 그 표에만 있던 글자(SQL 상자)는 뒤의 "어느 블록에도 안 들어간 글자 찾기" 가 따로 블록으로 만든다.
+    점수가 없는(우리가 만든) 블록은 건드리지 않는다.
+    """
+    tables = [b for b in blocks if b["type"] == "table" and b.get("score") is not None]
+    drop = set()
+    for big in tables:
+        for small in tables:
+            if small is big or id(small) in drop or id(big) in drop:
+                continue
+            if _area(small["bbox"]) < _area(big["bbox"]) and _mostly_inside(small["bbox"], big["bbox"], 0.8):
+                drop.add(id(big) if big["score"] <= small["score"] else id(small))
+    return [b for b in blocks if id(b) not in drop]
+
+
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
                        sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
                        image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0) -> list[dict]:
@@ -418,6 +437,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
     blocks = split_side_by_side_images(blocks, page_rgb, image_rects, image_split_min_gap_px)
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
+    blocks = drop_duplicate_tables(blocks)
     tables = [b for b in blocks if b["type"] == "table"]
     blocks = [b for b in blocks if b["type"] == "table" or not any(_mostly_inside(b["bbox"], t["bbox"], 0.8) for t in tables)]
     if not blocks:

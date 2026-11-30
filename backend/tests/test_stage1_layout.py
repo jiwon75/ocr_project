@@ -260,3 +260,17 @@ def test_text_layer_pieces_on_same_row_join():
              {"text": "데이터모델링의이해", "confidence": None, "box": [228.7, 811.5, 578.0, 864.7]},
              {"text": "1-1. 데이터모델링의이해…… 4", "confidence": None, "box": [153.7, 891.4, 1303.7, 944.7]}]
     assert join_lines(sort_lines(lines)) == "1. 데이터모델링의이해\n1-1. 데이터모델링의이해…… 4"
+
+
+def test_duplicate_nested_table_keeps_higher_score():
+    """SQLD 요약노트 10쪽: 같은 표를 좁게(0.72)·넓게(0.64, 옆 SQL 상자까지) 두 번 잡았다. 점수 높은 쪽만 남긴다."""
+    from app.pipeline.layout import drop_duplicate_tables
+
+    small = {"type": "table", "score": 0.7166, "bbox": [14.9, 1210.5, 265.8, 1371.8]}
+    big = {"type": "table", "score": 0.6362, "bbox": [12.8, 1206.5, 714.4, 1379.7]}
+    other = {"type": "table", "score": 0.71, "bbox": [383.4, 1397.8, 736.4, 1483.3]}
+    text = {"type": "text", "score": 0.5, "bbox": [16, 1177, 450, 1200]}
+    assert drop_duplicate_tables([text, big, small, other]) == [text, small, other]
+    # 넓은 쪽 점수가 더 높으면 넓은 쪽을 남긴다
+    big2 = {**big, "score": 0.9}
+    assert drop_duplicate_tables([big2, small]) == [big2]
