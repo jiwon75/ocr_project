@@ -2,6 +2,7 @@
 [1단계 — 이 파일이 하는 일]
 문서 전체의 구조를 먼저 파악한다.
   1) 모든 페이지에 레이아웃 분석을 돌려 블록(text/title/table/image/header/footer/caption)을 찾는다
+     나란히 놓인 그림 여러 개가 그림 블록 하나로 잡히면 그림마다 블록으로 나눈다 (split_side_by_side_images)
   2) 페이지 안에서 읽기 순서(reading order)를 정한다 — 2단 편집 문서도 왼쪽 단 → 오른쪽 단 순서로
   3) 읽기 순서대로 block_id(p1-b001)와 문서 전체 순번 order 를 붙인다
   4) structure.json 으로 저장한다
@@ -294,8 +295,98 @@ def uncovered_pdf_blocks(line_boxes: list[list[float]], blocks: list[dict]) -> l
     return found
 
 
+# ---------------------------------------------------------------------
+# 나란히 놓인 그림 여러 개를 그림마다 블록으로 나누기
+# ---------------------------------------------------------------------
+
+
+def _area(b: list[float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _split_by_pdf_images(bbox: list[float], image_rects: list[list[float]]) -> list[list[float]] | None:
+    """
+    디지털 PDF: 블록 안에 PDF 그림 파일이 2개 이상 있고, 그 그림들이 블록 대부분(80% 이상)을 채우면 그림 파일 위치대로 나눈다.
+    (그림이 아닌 부분이 많이 남는 블록을 나누면 그 부분의 글자를 잃으므로 나누지 않는다)
+    """
+    inside = [r for r in image_rects if _mostly_inside(r, bbox, 0.8)]
+    # 같은 그림이 겹쳐 그려진 경우(배경 + 위 그림 등) 거의 다 겹치는 것은 큰 쪽 하나만 남긴다
+    inside.sort(key=_area, reverse=True)
+    parts: list[list[float]] = []
+    for r in inside:
+        if not any(_mostly_inside(r, p, 0.5) for p in parts):
+            parts.append([max(r[0], bbox[0]), max(r[1], bbox[1]), min(r[2], bbox[2]), min(r[3], bbox[3])])
+    if len(parts) < 2 or sum(_area(p) for p in parts) < 0.8 * _area(bbox):
+        return None
+    return sorted(parts, key=lambda p: (p[0], p[1]))
+
+
+def _split_by_blank_columns(page_rgb: np.ndarray, bbox: list[float], min_gap_px: int) -> list[list[float]] | None:
+    """
+    그림 사이의 세로 빈 띠(위에서 아래까지 배경색만 있는 열이 min_gap_px 이상 이어지는 곳)로 나눈다.
+    배경색 = 블록 테두리 픽셀의 중앙값. 나눈 조각은 내용이 있는 곳에 맞게 상자를 줄인다.
+    너무 좁은 조각(블록 폭의 10% 미만)이 생기면 그림 일부(글자·아이콘)일 수 있어 나누지 않는다.
+    """
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    crop = page_rgb[y1:y2, x1:x2].astype(np.int16)
+    if crop.shape[0] < 4 or crop.shape[1] < 4:
+        return None
+    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+    bg = np.median(border, axis=0)
+    filled = np.abs(crop - bg).max(axis=2) > 20  # 배경과 다른 픽셀
+    cols = filled.any(axis=0)
+    spans, start, blank = [], None, 0
+    for i, f in enumerate(cols):
+        if f:
+            if start is None:
+                start = i
+            elif blank >= min_gap_px:
+                spans.append((start, i - blank))
+                start = i
+            blank = 0
+        else:
+            blank += 1
+    if start is not None:
+        spans.append((start, len(cols) - blank))
+    if len(spans) < 2 or min(b - a for a, b in spans) < 0.1 * crop.shape[1]:
+        return None
+    parts = []
+    for a, b in spans:
+        rows = np.where(filled[:, a:b].any(axis=1))[0]
+        parts.append([float(x1 + a), float(y1 + rows[0]), float(x1 + b), float(y1 + rows[-1] + 1)])
+    return parts
+
+
+def split_side_by_side_images(blocks: list[dict], page_rgb: np.ndarray, image_rects: list[list[float]] | None,
+                              min_gap_px: int) -> list[dict]:
+    """
+    레이아웃 모델이 나란히 놓인 그림 여러 개를 그림 블록 하나로 묶은 것을 그림마다 블록으로 나눈다.
+    (실제 사례: 'TR 심화 STORM-FIT 완전 정복.pdf' 13쪽, 마름모 택 3개가 블록 하나로 잡혀
+     그림 속 글자가 "BY GUARANTEED COMFORT AND GORE-TEX ..." 처럼 택끼리 섞여 읽혔다)
+    나뉜 블록은 각자 잘라서 그림 속 글자를 따로 읽고, 읽기 순서는 왼쪽부터가 된다.
+    차트(chart)는 막대·눈금 사이가 비어 있어도 하나의 그림이므로 나누지 않는다.
+    """
+    if min_gap_px <= 0:
+        return blocks
+    out = []
+    for b in blocks:
+        parts = None
+        if b["type"] == "image" and b.get("label") == "image":
+            if image_rects:
+                parts = _split_by_pdf_images(b["bbox"], image_rects)
+            if parts is None:
+                parts = _split_by_blank_columns(page_rgb, b["bbox"], min_gap_px)
+        if not parts:
+            out.append(b)
+            continue
+        for p in parts:
+            out.append({**b, "bbox": [round(v, 1) for v in p], "split_from": b["bbox"]})
+    return out
+
+
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
-                       sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None) -> list[dict]:
+                       sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
+                       image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0) -> list[dict]:
     """
     페이지 하나의 블록을 찾아 읽기 순서로 정렬해 돌려준다.
     블록을 하나도 못 찾으면 페이지 전체를 text 블록 하나로 둔다.
@@ -319,6 +410,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
                 "source": "text-layer" if page_info.get("text_layer") else "ocr",
             }
         )
+    blocks = split_side_by_side_images(blocks, page_rgb, image_rects, image_split_min_gap_px)
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
     tables = [b for b in blocks if b["type"] == "table"]
@@ -355,7 +447,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
 
 
 def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, sweep_uncovered: bool = False,
-               sweep_min_height_ratio: float = 0.0) -> dict:
+               sweep_min_height_ratio: float = 0.0, image_split_min_gap_px: int = 0) -> dict:
     """
     받는 값: 전처리 결과, 저장소, 엔진, {"doc_id", "file_name", "language"}, 블록 밖 글자 다시 찾기 여부
     돌려주는 값: structure dict (structure.json 에도 저장됨)
@@ -367,8 +459,14 @@ def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, swe
         pdf_path = storage.original("pdf") if prepared["kind"] == "pdf" else None
         for page in prepared["pages"]:  # 모든 페이지를 먼저 분석한다 (내용 처리는 2단계에서)
             page_rgb = load_page_rgb(storage.page_image(page["page"]))
+            image_rects = None
+            if pdf_path is not None and image_split_min_gap_px > 0:
+                from app.pipeline.preprocess import pdf_image_rects
+
+                image_rects = pdf_image_rects(pdf_path, page["page"], page["scale"])
             pages_blocks.append((page["page"], detect_page_blocks(engines, page_rgb, page, sweep_uncovered, sweep_min_height_ratio,
-                                                                  pdf_path if page.get("text_layer") else None)))
+                                                                  pdf_path if page.get("text_layer") else None,
+                                                                  image_rects, image_split_min_gap_px)))
         blocks = assign_block_ids(pages_blocks)
 
     structure = {

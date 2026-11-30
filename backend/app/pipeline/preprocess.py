@@ -117,3 +117,18 @@ def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float) -> li
         box = [min(w[1] for w in ws) * scale, min(w[2] for w in ws) * scale, max(w[3] for w in ws) * scale, max(w[4] for w in ws) * scale]
         result.append({"text": " ".join(w[5] for w in ws), "confidence": None, "box": [round(v, 1) for v in box]})
     return result
+
+
+def pdf_image_rects(pdf_path: Path, page_no: int, scale: float) -> list[list[float]]:
+    """
+    디지털 PDF 페이지에 붙어 있는 그림 파일들의 위치(픽셀 좌표) 목록.
+    레이아웃 모델이 나란히 놓인 그림 여러 장을 그림 블록 하나로 묶었을 때, 원래 그림 단위로 다시 나누는 데 쓴다.
+    """
+    with pymupdf.open(pdf_path) as doc:
+        infos = doc[page_no - 1].get_image_info()
+    rects = []
+    for info in infos:
+        x1, y1, x2, y2 = info["bbox"]
+        if x2 - x1 > 1 and y2 - y1 > 1:
+            rects.append([round(x1 * scale, 1), round(y1 * scale, 1), round(x2 * scale, 1), round(y2 * scale, 1)])
+    return rects
