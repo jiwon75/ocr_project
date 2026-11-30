@@ -487,3 +487,36 @@ def test_markdown_table_without_header_row():
         {"row": r, "col": c, "rowspan": 1, "colspan": 1, "status": "done", "text": f"r{r}c{c}"} for r in range(2) for c in range(2)]}
     md = table_to_markdown("b", table).splitlines()
     assert md[0].replace(" ", "") == "|||" and md[2] == "| r0c0 | r0c1 |" and len(md) == 4
+
+
+def test_ruled_grid_nested_table_without_side_borders():
+    """SQLD 요약노트 8쪽 "삽입/갱신/삭제 이상" 표: 양옆 테두리가 없고, "갱신 이상" 칸 안에 작은 표가 있다."""
+    import numpy as np
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.table import ruled_grid
+
+    img = np.full((300, 600, 3), 255, np.uint8)
+    for y in (5, 100, 240, 295):
+        img[y, :] = 120  # 바깥 가로 선 (양 끝까지)
+    img[5:296, 150] = 120  # 가운데 세로 선 하나
+    for y in (140, 170, 200):
+        img[y, 200:500] = 160  # 안쪽 표 가로 선
+    for x in (200, 300, 400, 500):
+        img[140:201, x] = 160
+
+    def line(t, box):
+        return {"text": t, "box": box, "confidence": None}
+
+    lines = [line("삽입 이상", [20, 20, 100, 40]), line("추가될 때 생기는 현상", [170, 20, 450, 40]),
+             line("갱신 이상", [20, 110, 100, 130]), line("ex) 학생+수강", [170, 112, 400, 132]),
+             line("학번", [220, 145, 280, 165]), line("이름", [320, 145, 380, 165]), line("과목", [420, 145, 480, 165]),
+             line("1001", [220, 175, 280, 195]), line("민수", [320, 175, 380, 195]), line("통계", [420, 175, 480, 195]),
+             line("데이터 불일치가 발생", [170, 210, 450, 230]),
+             line("삭제 이상", [20, 250, 100, 270]), line("다른 정보까지 삭제되는 현상", [170, 250, 500, 270])]
+    g = ruled_grid(img, sort_lines(lines))
+    assert g is not None and (g["n_rows"], g["n_cols"]) == (3, 2) and not g["head"] and not g["tail"]
+    mid = next(c for c in g["cells"] if c["row"] == 1 and c["col"] == 1)
+    assert mid["sub_tables"] == [{"n_rows": 2, "n_cols": 3, "rows": [["학번", "이름", "과목"], ["1001", "민수", "통계"]]}]
+    assert [l["text"] for l in sort_lines(mid["_lines"])] == ["ex) 학생+수강", "학번 | 이름 | 과목", "1001 | 민수 | 통계", "데이터 불일치가 발생"]
+    last = next(c for c in g["cells"] if c["row"] == 2 and c["col"] == 0)
+    assert [l["text"] for l in last["_lines"]] == ["삭제 이상"]

@@ -225,6 +225,68 @@ def _runs(profile: np.ndarray, threshold: float, merge_px: int = 4) -> list[floa
     return out
 
 
+def _nest_sub_tables(cell: dict, mask: np.ndarray) -> None:
+    """
+    칸 안에 작은 표(표 안의 표)가 있으면 찾아서 cell["sub_tables"] 로 만들고, 칸 글자에는 행마다 "학번 | 이름 | ..." 한 줄로 넣는다.
+    실제 사례: SQLD 요약노트 8쪽 "갱신 이상" 칸 안의 "학번 | 이름 | 학과 | 과목" 표. 나란한 줄 때문에 표 전체가 무너졌다.
+    방법: 칸의 줄을 행으로 묶어 "줄이 2개 이상 나란한 행" 이 2행 이상 이어지고, 그 범위에 안쪽 표의 가로 선이
+    2개 이상 있으면 안쪽 표로 본다. (선이 없으면 바깥 표의 세로 선이 빠진 것일 수 있어 건드리지 않는다)
+    열은 그 행들의 줄 가로 범위를 겹치는 것끼리 합쳐 만든다. 줄 하나가 두 열에 걸치면 표가 아니라고 보고 그대로 둔다.
+    """
+    lines = sort_lines(cell["_lines"])
+    rows: dict[int, list[dict]] = {}
+    for l in lines:
+        rows.setdefault(l["row"], []).append(l)
+    order = sorted(rows)
+    runs, cur = [], []
+    for r in order:
+        if len(rows[r]) >= 2:
+            cur.append(r)
+            continue
+        if len(cur) >= 2:
+            runs.append(cur)
+        cur = []
+    if len(cur) >= 2:
+        runs.append(cur)
+    if not runs:
+        return
+    keep = [l for l in lines]
+    subs = []
+    for run in runs:
+        members = [l for r in run for l in rows[r]]
+        spans: list[list[float]] = []
+        for x0, x1 in sorted([l["box"][0], l["box"][2]] for l in members):
+            if spans and x0 <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], x1)
+            else:
+                spans.append([x0, x1])
+        if len(spans) < 2:
+            continue
+        x0, x1 = int(spans[0][0]), int(spans[-1][1])
+        y0 = max(0, int(min(l["box"][1] for l in members)) - 15)
+        y1 = int(max(l["box"][3] for l in members)) + 15
+        if len(_runs(mask[y0:y1, x0:x1].mean(axis=1), 0.8)) < 2:
+            continue
+        table_rows = []
+        for r in run:
+            texts = [""] * len(spans)
+            for l in rows[r]:
+                i = next(i for i, (a, b) in enumerate(spans) if a <= l["box"][0] and l["box"][2] <= b)
+                texts[i] = (texts[i] + " " + l["text"]).strip()
+            table_rows.append(texts)
+            row_lines = rows[r]
+            confs = [l["confidence"] for l in row_lines if l.get("confidence") is not None]
+            keep = [l for l in keep if l not in row_lines]
+            keep.append({"text": " | ".join(texts), "confidence": min(confs) if confs else None,
+                         "box": [min(l["box"][0] for l in row_lines), min(l["box"][1] for l in row_lines),
+                                 max(l["box"][2] for l in row_lines), max(l["box"][3] for l in row_lines)],
+                         "sub_table_row": True})
+        subs.append({"n_rows": len(table_rows), "n_cols": len(spans), "rows": table_rows})
+    if subs:
+        cell["_lines"] = keep
+        cell["sub_tables"] = subs
+
+
 def ruled_grid(crop: np.ndarray, lines: list[dict]) -> dict | None:
     """
     칸 선이 그려진 표에서 선 위치로 행·열·병합 칸을 찾는다. 선이 부족하면 None (다른 방법을 쓴다).
@@ -243,6 +305,10 @@ def ruled_grid(crop: np.ndarray, lines: list[dict]) -> dict | None:
     mask = _rule_mask(crop)
     h, w = mask.shape
     vx = _runs(mask.mean(axis=0), 0.6)
+    # 왼쪽·오른쪽 테두리가 없는 표(가로 선만 끝까지 긋고 가운데 세로 선 하나로 나눈 표)는 표 양 끝을 테두리로 본다
+    full_rows = _runs(mask.mean(axis=1), 0.9)
+    if 1 <= len(vx) < 3 and len(full_rows) >= 2:
+        vx = sorted(vx + [x for x in (0.0, w - 1.0) if all(abs(x - v) > 15 for v in vx)])
     if len(vx) < 3:
         return None
     cols = [(a, b) for a, b in zip(vx, vx[1:]) if b - a > 15]
@@ -318,6 +384,9 @@ def ruled_grid(crop: np.ndarray, lines: list[dict]) -> dict | None:
     filled_cols = {col for c in cells if c["_lines"] for col in range(c["col"], c["col"] + c["colspan"])}
     if filled_cols != set(range(n_cols)):
         return None
+    # 칸 안에 작은 표가 들어 있으면(표 안의 표) 그 부분은 안쪽 표로 따로 만든다
+    for c in cells:
+        _nest_sub_tables(c, mask)
     # 한 칸에 같은 높이의 줄이 나란히 2개 이상이면 선 없는 열이 더 있는 것이다 (머리글 줄에 세로 선이 없는 표)
     for c in cells:
         ls = c["_lines"]
@@ -372,6 +441,8 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
     force_lines = source == "text-layer" and line_grid is not None
     # 칸 선이 그려진 이미지 표는 선 위치로 칸을 만든다 (가장 정확하다. 병합 칸도 선이 없는 곳으로 알 수 있다)
     ruled = ruled_grid(crop, lines) if source == "ocr" else None
+    # 디지털 PDF 표도 칸 선 표를 만들어 두고, 구조 모델 결과가 글자를 표 밖으로 흘렸을 때만 쓴다 (아래)
+    ruled_backup = ruled_grid(crop, lines) if source == "text-layer" else None
 
     if structure_ok:
         per_cell, unassigned = assign_lines_to_cells(lines, cell_boxes)
@@ -421,6 +492,17 @@ def process_table_block(ctx: ProcessContext, block: dict) -> dict:
         # 구조 모델이 맨 위·아래 행을 통째로 놓쳐 그 행 글자가 표 밖으로 나온 경우, 열 자리에 맞으면 행으로 되살린다
         cells, n_rows, caption_lines, unassigned = recover_edge_rows(cells, n_rows, n_cols, caption_lines, unassigned)
         result["grid_source"] = "structure"
+        # 디지털 PDF 표인데 구조 모델 결과로는 글자가 표 밖(위·아래)으로 남으면, 칸 선으로 만든 표가 모든 글자를 칸에
+        # 넣을 때 그것을 쓴다. (실제 사례: SQLD 요약노트 8쪽 "삽입/갱신/삭제 이상" 표 — "갱신 이상" 칸 안의 작은 표 때문에
+        # 구조 모델이 9행 5열로 잘못 나눠 "삭제 이상" 행이 통째로 표 밖으로 나왔다)
+        if ruled_backup is not None and (caption_lines or unassigned) and not (ruled_backup["head"] or ruled_backup["tail"]):
+            cells, n_rows, n_cols = ruled_backup["cells"], ruled_backup["n_rows"], ruled_backup["n_cols"]
+            caption_lines, unassigned = [], []
+            result["grid_source"] = "rules"
+    elif ruled_backup is not None:
+        cells, n_rows, n_cols = ruled_backup["cells"], ruled_backup["n_rows"], ruled_backup["n_cols"]
+        caption_lines, unassigned = ruled_backup["head"], ruled_backup["tail"]
+        result["grid_source"] = "rules"
     else:
         # 구조도 못 알아내고 글자 줄로도 표 모양이 안 나오면 표 전체를 실패로 둔다.
         # 글자만 한 줄로 이어 붙이면 표의 의미가 망가지기 때문

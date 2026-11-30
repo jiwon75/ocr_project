@@ -18,6 +18,44 @@ const pieceText = (blockId, piece, where) => (piece.status === 'failed' ? failMa
  * 표 블록 결과(result.table)를 HTML 표로 그린다. 병합 칸(rowspan/colspan)도 그대로 살린다.
  * 표 제목(caption)은 표 위에, 칸 밖 글자(자막 등, outside_text)는 표 아래에 둔다 — 다운로드 결과와 같은 순서.
  */
+/**
+ * 칸 안에 작은 표(표 안의 표)가 있으면 그 부분을 안쪽 표로 그린다.
+ * 칸 글자에는 안쪽 표 행이 "학번 | 이름 | ..." 한 줄씩 들어 있으므로, 첫 행과 같은 줄부터 행 수만큼을 표로 바꾼다.
+ */
+function cellWithSubTables(c) {
+  const lines = (c.text ?? '').split('\n')
+  const out = []
+  let text = []
+  const flush = () => {
+    if (text.length) out.push(<div key={`t${out.length}`}>{text.join('\n')}</div>)
+    text = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const sub = c.sub_tables.find((t) => t.rows?.[0]?.join(' | ') === lines[i])
+    if (!sub) {
+      text.push(lines[i])
+      continue
+    }
+    flush()
+    out.push(
+      <table key={`s${out.length}`} className="sub-table">
+        <tbody>
+          {sub.rows.map((row, r) => (
+            <tr key={r}>
+              {row.map((v, k) => (
+                <td key={k}>{v}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>,
+    )
+    i += sub.rows.length - 1
+  }
+  flush()
+  return out
+}
+
 function TableView({ blockId, result }) {
   const { n_rows: nRows, cells, caption } = result.table
   // 표 위 글자(제목·배너). 예전 결과는 caption 한 조각만 있다
@@ -65,6 +103,8 @@ function TableView({ blockId, result }) {
                         ? c.uncertain_text
                           ? `${c.uncertain_text} (?)`
                           : failMark(blockId, `r${c.row + 1}c${c.col + 1}`)
+                        : c.sub_tables?.length
+                        ? cellWithSubTables(c)
                         : c.text}
                     </Tag>
                   )
