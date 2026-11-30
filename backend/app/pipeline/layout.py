@@ -250,6 +250,34 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
     return [b for b in boxes if id(b) not in icons]
 
 
+def _trim_icons(engines, page_rgb: np.ndarray, g: list[float]) -> list[float] | None:
+    """
+    글 묶음 상자를 다시 잘라 글자를 찾아, 글자 옆에 붙은 아이콘을 상자에서 뺀다. 아이콘뿐이면 None.
+    페이지 전체에서 찾을 때는 글자와 바로 옆 아이콘이 한 상자로 잡히기도 한다
+    (실제 사례: 쇼핑앱 캡처 "무료배송 🚚" 배지 — 트럭 아이콘까지 한 블록이 됐다. 잘라서 다시 찾으면 "무료배송" 과 트럭("tb")이 나뉜다)
+    다시 찾은 글자가 없으면 묶음을 그대로 둔다.
+    """
+    if not hasattr(engines, "recognize"):
+        return g
+    h, w = page_rgb.shape[:2]
+    pad = 4
+    x0, y0 = max(0, int(g[0]) - pad), max(0, int(g[1]) - pad)
+    x1, y1 = min(w, int(round(g[2])) + pad), min(h, int(round(g[3])) + pad)
+    crop = page_rgb[y0:y1, x0:x1]
+    if crop.size == 0:
+        return g
+    boxes = [[b[0] + x0, b[1] + y0, b[2] + x0, b[3] + y0] for b in engines.detect_text(crop)]
+    if not boxes:
+        return g
+    kept = _drop_icons(engines, page_rgb, boxes)
+    if len(kept) == len(boxes):
+        return g
+    if not kept:
+        return None
+    return [max(g[0], min(b[0] for b in kept)), max(g[1], min(b[1] for b in kept)),
+            min(g[2], max(b[2] for b in kept)), min(g[3], max(b[3] for b in kept))]
+
+
 def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], source: str, min_height_ratio: float = 0.0) -> list[dict]:
     """
     레이아웃 모델이 놓친 글자를 찾는다. (실제 사례: 영상 캡처 아래쪽 자막을 아무 블록으로도 잡지 않아 결과에서 통째로 빠졌다)
@@ -287,6 +315,8 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         groups = [g for g in _group_boxes(loose, 0.6, hgap_ratio=1.0) if any(_inside(b, g) for b in tall)]
     else:
         groups = _group_boxes(loose, 0.6, hgap_ratio=1.0)
+    if page_rgb is not None:
+        groups = [t for g in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}

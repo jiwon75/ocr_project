@@ -75,6 +75,8 @@ def test_phone_capture_keeps_tab_names_and_drops_icons():
 
     class _Eng:
         def detect_text(self, page):
+            if page.shape[0] != 2622:
+                return []  # 묶음을 잘라 다시 찾는 경우: 여기서는 찾은 글자가 없다고 본다(묶음 그대로)
             self.order = list(boxes)
             return [list(b) for b in boxes.values()]
 
@@ -104,6 +106,38 @@ def test_scattered_boxes_far_apart_are_not_a_table():
              [60, 361, 200, 420], [380, 356, 520, 426], [690, 357, 800, 430], [1000, 357, 1100, 430],
              [60, 1800, 180, 1840], [700, 1800, 820, 1840], [60, 2400, 180, 2440], [380, 2400, 520, 2440]]
     assert _table_from_boxes(boxes) is None
+
+
+def test_icon_next_to_text_is_trimmed_from_block():
+    """"무료배송 🚚" 배지: 페이지에서는 글자와 트럭 아이콘이 한 상자로 잡히지만, 잘라서 다시 찾으면 나뉜다.
+    트럭("tb", 한국어 모델은 못 읽음)은 상자에서 빼고 "무료배송" 만 블록으로 둔다."""
+    import numpy as np
+    from app.pipeline.layout import uncovered_text_blocks
+
+    page = np.zeros((2622, 1206, 3), np.uint8)
+    badge = [923, 2285, 1150, 2360]
+
+    class _Eng:
+        def detect_text(self, img):
+            if img.shape[0] == 2622:
+                return [list(badge)]  # 페이지에서는 한 상자
+            return [[30, 27, 174, 79], [166, 37, 217, 73]]  # 잘라서 찾으면 글자 / 트럭 (crop 좌표)
+
+        def recognize(self, images, language):
+            out = []
+            for im in images:
+                if im.shape[1] > 2 * im.shape[0]:
+                    out.append({"text": "무료배송", "confidence": 0.99, "lang": "ko",
+                                "candidates": {"ko": {"text": "무료배송", "confidence": 0.99}, "en": {"text": "EH", "confidence": 0.2}}})
+                else:
+                    out.append({"text": "tb", "confidence": 0.57, "lang": "en",
+                                "candidates": {"ko": {"text": "", "confidence": 0.0}, "en": {"text": "tb", "confidence": 0.57}}})
+            return out
+
+    found = uncovered_text_blocks(_Eng(), page, [], "ocr", 0.03)
+    assert len(found) == 1
+    x0, y0 = badge[0] - 4, badge[1] - 4
+    assert found[0]["bbox"] == [x0 + 30, y0 + 27, x0 + 174, y0 + 79]
 
 
 def _b(name, x1, y1, x2, y2):
