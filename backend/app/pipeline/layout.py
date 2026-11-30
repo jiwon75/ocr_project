@@ -211,10 +211,15 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         found.append({"type": "table", "label": "uncovered_table", "score": None,
                       "bbox": [round(v, 1) for v in table_box], "source": source})
         loose = [b for b in loose if not _inside(b, table_box)]
+    # 먼저 문단으로 묶고 나서, 묶음 안에 기준 높이 이상인 줄이 하나도 없는 묶음만 버린다.
+    # 줄마다 먼저 버리면 큰 글자 바로 위·아래의 조금 작은 줄까지 사라진다
+    # (실제 사례: SQLD 요약노트 1쪽 "꿈꾸는 / 라이언" 에서 높이 55px 인 "꿈꾸는" 줄이 기준 65px 에 걸려 "라이언" 만 남았다)
     if min_height_ratio and page_rgb is not None:
         min_h = page_rgb.shape[0] * min_height_ratio
-        loose = [b for b in loose if b[3] - b[1] >= min_h]
-    groups = _group_boxes(loose, 0.6)
+        tall = [b for b in loose if b[3] - b[1] >= min_h]
+        groups = [g for g in _group_boxes(loose, 0.6) if any(_inside(b, g) for b in tall)]
+    else:
+        groups = _group_boxes(loose, 0.6)
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}

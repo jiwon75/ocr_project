@@ -44,6 +44,22 @@ def test_uncovered_grid_becomes_one_table_block():
     assert [(b["type"], b["bbox"]) for b in found] == [("table", [100, 100, 330, 280]), ("text", [300, 700, 600, 760])]
 
 
+def test_small_line_next_to_big_line_is_kept():
+    """SQLD 요약노트 1쪽: "꿈꾸는"(높이 55) 바로 아래 "라이언"(높이 66). 기준 65 에 걸린 "꿈꾸는" 이 버려져 "라이언" 만 남았다.
+    큰 줄과 한 문단으로 묶이는 작은 줄은 남기고, 따로 떨어진 작은 글자(재생 시간 등)만 버린다."""
+    import numpy as np
+    from app.pipeline.layout import uncovered_text_blocks
+
+    class _Det:
+        @staticmethod
+        def detect_text(page):
+            return [[1230, 72, 1390, 127], [1272, 133, 1442, 199],  # 꿈꾸는 / 라이언
+                    [10, 2100, 120, 2130]]  # 멀리 떨어진 작은 글자 → 버림
+
+    found = uncovered_text_blocks(_Det(), np.zeros((2167, 1500, 3), np.uint8), [], "ocr", 0.03)
+    assert [b["bbox"] for b in found] == [[1230, 72, 1442, 199]]
+
+
 def _b(name, x1, y1, x2, y2):
     return {"name": name, "bbox": [x1, y1, x2, y2]}
 
