@@ -408,6 +408,34 @@ def drop_duplicate_tables(blocks: list[dict]) -> list[dict]:
     return [b for b in blocks if id(b) not in drop]
 
 
+def split_composite_images(engines, page_rgb: np.ndarray, blocks: list[dict]) -> list[dict]:
+    """
+    그림 블록 안에 표 블록이 들어 있으면 그 그림은 사진이 아니라 "글 상자 + 표" 를 모아 그린 설명 그림이다.
+    그림 블록을 빼고, 그 안의 글자를 묶음마다 따로 블록으로 만든다: 행·열로 가지런한 묶음은 표, 나머지는 글.
+    실제 사례: SQLD 요약노트 10쪽 "SELECT 이름, 잔액+대출 FROM 금융 → 결과표" 두 쌍(2×2)이 그림 하나로 잡혀
+    그림 속 글자가 한 줄로 섞여 나오고, 결과표 두 개 중 하나만 표로 나왔다.
+    묶을 때 줄 높이를 기준으로 하므로 위·아래 결과표처럼 틈이 있는 묶음은 따로 나뉜다.
+    """
+    tables = [b for b in blocks if b["type"] == "table"]
+    targets = [b for b in blocks if b["type"] == "image" and any(_mostly_inside(t["bbox"], b["bbox"], 0.8) for t in tables)]
+    if not targets:
+        return blocks
+    detected = engines.detect_text(page_rgb)
+    out = [b for b in blocks if b not in targets]
+    for img in targets:
+        inner = [t for t in tables if _mostly_inside(t["bbox"], img["bbox"], 0.8)]
+        boxes = [b for b in detected if _inside(b, img["bbox"]) and not any(_mostly_inside(b, t["bbox"]) for t in inner)]
+        if not boxes:
+            out.append(img)  # 표 밖 글자가 없으면 그림으로 둔다 (그림 + 표 한 개)
+            continue
+        for g in _group_boxes(boxes, 0.6, _median_height(boxes)):
+            members = [b for b in boxes if _inside(b, g)]
+            is_table = len(members) >= 6 and _table_from_boxes(members, min_rows=3, min_cols=2) is not None
+            out.append({"type": "table" if is_table else "text", "label": "image_part_table" if is_table else "image_part_text",
+                        "score": None, "bbox": [round(v, 1) for v in g], "source": img["source"], "split_from": img["bbox"]})
+    return out
+
+
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
                        sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
                        image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0) -> list[dict]:
@@ -438,6 +466,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
     blocks = drop_duplicate_tables(blocks)
+    blocks = split_composite_images(engines, page_rgb, blocks)
     tables = [b for b in blocks if b["type"] == "table"]
     blocks = [b for b in blocks if b["type"] == "table" or not any(_mostly_inside(b["bbox"], t["bbox"], 0.8) for t in tables)]
     if not blocks:

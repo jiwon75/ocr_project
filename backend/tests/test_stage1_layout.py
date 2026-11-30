@@ -274,3 +274,29 @@ def test_duplicate_nested_table_keeps_higher_score():
     # 넓은 쪽 점수가 더 높으면 넓은 쪽을 남긴다
     big2 = {**big, "score": 0.9}
     assert drop_duplicate_tables([big2, small]) == [big2]
+
+
+def test_composite_image_with_table_is_split_into_parts():
+    """SQLD 요약노트 10쪽: "SQL 상자 → 결과표" 두 쌍(2×2)이 그림 하나로 잡혔다. 그림 안 표가 있으면 묶음마다 블록으로 나눈다."""
+    from app.pipeline.layout import split_composite_images
+
+    boxes = [[35, 895, 253, 929], [37, 923, 142, 959],                       # SELECT 이름, 잔액+대출 / FROM 금융
+             [487, 885, 528, 918], [567, 886, 640, 916],                      # 이름 | 잔액+대출
+             [483, 928, 533, 956], [633, 922, 716, 954],                      # 김민수 | Null
+             [482, 968, 533, 995], [583, 970, 625, 993],                      # 최철수 | -500
+             [36, 1032, 321, 1062], [37, 1057, 141, 1093],                    # SELECT 이름, 잔액+NVL(대출, 0) / FROM 금융
+             [488, 1030, 527, 1059], [566, 1027, 640, 1060]]                  # 아래 표 (이미 표 블록)
+
+    class Engines:
+        def detect_text(self, img):
+            return boxes
+
+    img = {"type": "image", "label": "image", "score": 0.8, "bbox": [10.8, 864.4, 701.2, 1132.9], "source": "text-layer"}
+    table = {"type": "table", "label": "table", "score": 0.7, "bbox": [453.1, 1010.9, 646.0, 1132.8], "source": "text-layer"}
+    out = split_composite_images(Engines(), None, [img, table])
+    assert img not in out and table in out
+    parts = sorted((b for b in out if b is not table), key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    assert [b["type"] for b in parts] == ["table", "text", "text"]  # 위 결과표, 위 SQL, 아래 SQL
+    # 표가 안 들어 있는 보통 그림은 그대로
+    photo = {**img, "bbox": [0, 0, 300, 300]}
+    assert split_composite_images(Engines(), None, [photo]) == [photo]
