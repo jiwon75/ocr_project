@@ -47,7 +47,7 @@
 | 역할 | 선택 | 이유 |
 |---|---|---|
 | 레이아웃(1단계) | PP-DocLayout_plus-L | 이 PC(CPU)에서 직접 비교: S 모델은 제목·문단을 놓쳤고 plus-L 은 모두 찾음. 페이지당 약 2초 |
-| 글자 검출/인식 | PP-OCRv5 mobile det + `korean_` / `en_` rec | 빠름(블록당 0.1~0.3초). 한국어 모델은 영어도 읽음. **자동** 모드는 줄마다 두 모델 중 confidence 가 높은 쪽을 고름 → 섞인 문서 처리 |
+| 글자 검출/인식 | PP-OCRv6 tiny det (저사양 PC 실험값, 원래 PP-OCRv5 mobile det) + `korean_` / `en_` rec | 빠름(블록당 0.1~0.3초). 한국어 모델은 영어도 읽음. **자동** 모드는 줄마다 두 모델 중 confidence 가 높은 쪽을 고름 → 섞인 문서 처리 |
 | 표 구조 | SLANet_plus | 행·열·병합(colspan/rowspan)을 HTML 구조로 줌 |
 | PDF | PyMuPDF | 페이지 렌더링 + 텍스트 레이어 직접 추출을 한 라이브러리로 |
 | HWP | 직접 파싱 (olefile / zip+XML) | 아래 참고 |
@@ -177,7 +177,7 @@ copy .env.example .env
 | `MAX_PAGES` | 20 | PDF 최대 페이지 |
 | `PROCESS_TIMEOUT_SEC` | 120 | 파일 하나(1~3단계) 시간 제한. 스캔본 20쪽 × 약 5초 = 약 100초 |
 | `OCR_CONFIDENCE_THRESHOLD` | 0.8 | 이보다 낮으면 "추출 실패" |
-| `OCR_CONFIDENCE_AGG` | mean | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`) |
+| `OCR_CONFIDENCE_AGG` | min | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`). 저사양 PC 실험으로 min (원래 mean) |
 | `WORKER_COUNT` | 2 | 동시에 처리할 파일 수. 폴더 일괄 변환 "동시에" 가 실제로 함께 처리되려면 2 이상 |
 | `DB_PATH` / `STORAGE_DIR` / `LOG_DIR` | ./data/app.db 등 | backend 폴더 기준 |
 | `CORS_ORIGINS` | 5173 포트 | 프론트 주소 (JSON 배열) |
@@ -219,14 +219,14 @@ copy .env.example .env
 **AI한테 OCR 맡기기**는 저장된 블록 이미지들을 Ollama 비전 모델에 보내 기존 OCR 결과와 나란히 보여 줍니다. 결과는 자동으로 덮어쓰지 않으며, 사용자가 고른 블록만 수정 필드에 적용합니다. 원본 OCR 결과는 그대로 남습니다. 표는 기존 행·열 수와 AI 결과가 맞을 때 셀에 적용해 표 구조를 보존합니다. 문서의 블록 이미지마다 모델을 한 번 호출하므로 블록이 많으면 오래 걸릴 수 있습니다. 이미지 crop 이 없는 HWP 직접 파싱 블록은 대상에서 제외됩니다.
 
 ```powershell
-ollama pull gemma4:e4b   # 처음 한 번 (이미 있으면 생략)
+ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M
 ```
 
 | 항목 | 기본값 | 설명 |
 |---|---|---|
 | `LLM_ENABLED` | true | false 면 도우미를 끈다 |
 | `OLLAMA_URL` | http://localhost:11434 | Ollama 주소 |
-| `OLLAMA_MODEL` | gemma4:e4b | 이 PC(RTX 2060)에서 요약 4~5초, 교정 3~40초. 첫 요청은 모델 로딩으로 1~3분 |
+| `OLLAMA_MODEL` | gemma4:e2b | 저사양 PC(GPU 사용 불가) 실험값, 아직 측정 전. 원래 값 gemma4:e4b 는 RTX 2060 PC 에서 요약 4~5초, 교정 3~40초. 첫 요청은 모델 로딩으로 1~3분 |
 | `OLLAMA_TIMEOUT_SEC` | 300 | 요청 하나 최대 대기 시간 |
 | `LLM_CHUNK_CHARS` | 2500 | 긴 문서를 이 글자 수씩 나눠 보낸다 (요약은 부분 요약 → 합치기) |
 | `LLM_CORRECTION_MIN_SIMILARITY` | 0.6 | 교정 제안이 원래 글자와 (자모 기준) 이만큼 닮아야 받아 준다 |
@@ -420,3 +420,27 @@ ORDER BY u.id;
   - "동시에" 의 실제 동시 처리 수는 `WORKER_COUNT` 입니다. CPU 만 쓰는 PC 에서는 두 파일이 CPU 를 나눠 써서 전체 시간이 크게 줄지 않을 수 있고, 워커마다 메모리를 약 1.5GB 씁니다. 메모리가 부족한 PC 는 `WORKER_COUNT=1` 로 두고 순서대로 방식을 쓰세요.
   - 고르기 단계의 목록(체크한 파일)은 새로고침하면 사라집니다. 변환을 시작한 뒤에는 주소(`?batch=`)에 남아서 새로고침·뒤로 가기를 해도 결과 목록이 다시 보입니다.
 - 처리 로직(`runner.run_document`)은 API 와 분리돼 있어, `worker.py` 만 Celery/RQ 로 바꾸면 작업 큐로 옮길 수 있습니다.
+
+## 저사양 PC 추천 구성 실험 (wooju_test 브랜치, 2026-11-30)
+
+기준 PC: CPU i5-6500 / GPU GTX 750(그래픽 메모리 1~2GB → 사용 불가, CPU 로 처리) / RAM 16GB, 파일당 30초 제한.
+"지금 모델보다 무겁지 않은 것" 중에서 기본값 3개를 바꿨다. **아직 비교 문서로 측정하지 않은 실험값**이다.
+
+| 설정 | 원래 값 | 실험 값 | 이유 |
+|---|---|---|---|
+| `TEXT_DET_MODEL` | PP-OCRv5_mobile_det (4.8MB) | PP-OCRv6_tiny_det (1.9MB) | 더 가볍고, 공식 정확도 표에서 v5 mobile 보다 높음 |
+| `OCR_CONFIDENCE_AGG` | mean | min | mean 으로는 오타 있는 블록도 0.8 아래로 거의 안 떨어짐 (비교 문서 151블록 중 0개) |
+| `OLLAMA_MODEL` | gemma4:e4b (6.6GB) | gemma4:e2b (4.6GB) | CPU 로 돌아 느리므로 같은 계열 작은 모델. AI OCR 때문에 이미지 지원 모델 유지 |
+
+풀 받은 뒤 할 일
+1. `backend/.env` 는 git 에 없어서 자동으로 안 바뀐다. `.env` 에 위 세 줄이 있으면 실험 값으로 고치거나 `.env.example` 을 다시 복사한다
+2. `ollama pull gemma4:e2b` (맥은 `hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M`)
+3. OCR 모델은 첫 실행 때 자동으로 내려받는다
+
+비교 방법 (원래 값과 후보를 한 번에)
+```
+backend/.venv/bin/python eval/compare_ocr.py --docs "비교 문서 폴더" --configs eval/configs/저사양_OCR_후보.json
+backend/.venv/bin/python eval/compare_llm.py --docs "비교 문서 폴더" --models gemma4:e2b gemma3:4b gemma4:e4b
+```
+확인할 것: 스캔 문서 CER, 실패 블록 수(min 으로 바꾸면 늘 수 있음), 문서별 최대 처리 시간(30초 이내인지는 저사양 PC 에서 직접)
+
