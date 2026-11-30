@@ -209,3 +209,30 @@ def test_text_hidden_under_opaque_picture_is_skipped(tmp_path):
     doc.save(tmp_path / "t.pdf")
     texts = [l["text"] for l in pdf_words_in_bbox(tmp_path / "t.pdf", 1, [0, 0, 400, 300], 1.0)]
     assert "visible" in texts and "framed" in texts and "hidden" not in texts
+
+
+def test_punctuation_only_text_layer_falls_back_to_ocr(tmp_path):
+    """SQLD 요약노트 3쪽: 그림으로 된 표 영역에 PDF 글자는 "," 하나뿐이었는데, 그걸 그대로 써서 OCR 을 건너뛰고 칸이 비었다."""
+    from types import SimpleNamespace
+    import numpy as np
+    import pymupdf
+    from app.pipeline.processors import common
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_text((50, 50), ",", fontsize=12)
+    page.insert_text((50, 250), "본문 글자", fontsize=12, fontname="korea")
+    doc.save(tmp_path / "t.pdf")
+
+    called = []
+    ctx = SimpleNamespace(pdf_path=tmp_path / "t.pdf", page_info=lambda n: {"scale": 1.0})
+    orig = common.ocr_lines
+    common.ocr_lines = lambda c, crop: called.append(1) or [{"text": "표 글자", "confidence": 0.9, "box": [0, 0, 10, 10]}]
+    try:
+        crop = np.zeros((10, 10, 3), np.uint8)
+        lines, source = common.read_lines(ctx, {"source": "text-layer", "page": 1, "bbox": [0, 0, 400, 100]}, crop, (0, 0))
+        assert source == "ocr" and called
+        lines, source = common.read_lines(ctx, {"source": "text-layer", "page": 1, "bbox": [0, 200, 400, 300]}, crop, (0, 200))
+        assert source == "text-layer" and "본문" in lines[0]["text"]
+    finally:
+        common.ocr_lines = orig

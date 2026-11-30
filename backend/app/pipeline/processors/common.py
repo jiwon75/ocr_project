@@ -167,18 +167,23 @@ def drop_duplicate_lines(lines: list[dict]) -> list[dict]:
     return [l for k, l in enumerate(lines) if k not in drop]
 
 
+_MEANINGFUL_CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
+
+
 def read_lines(ctx: ProcessContext, block: dict, crop: np.ndarray, offset: tuple[float, float]) -> tuple[list[dict], str]:
     """
     블록의 글자 줄을 얻는다.
     - 디지털 PDF 페이지(텍스트 레이어 있음): 파일에 저장된 글자를 그대로 꺼낸다 (OCR 오인식이 없다)
-      단, 그 영역에 저장된 글자가 하나도 없으면(예: PDF 안에 붙여 넣은 스캔 이미지) OCR 로 읽는다
+      단, 그 영역에 저장된 글자(한글·영문·숫자)가 하나도 없으면(예: PDF 안에 붙여 넣은 스캔 이미지) OCR 로 읽는다
     - 그 밖: OCR
     돌려주는 값: (줄 목록, 실제로 쓴 방법 "text-layer"|"ocr")  — 줄의 box 는 crop 기준 좌표
     """
     if block.get("source") == "text-layer" and ctx.pdf_path is not None:
         info = ctx.page_info(block["page"])
         lines = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"])
-        if any(l["text"].strip() for l in lines):
+        # 문장부호만 있으면(그림 뒤에 남은 "," 한 글자 등) 글자가 없는 것으로 보고 OCR 로 읽는다
+        # (실제 사례: SQLD 요약노트 3쪽 그림으로 된 표가 "," 하나 때문에 OCR 을 건너뛰어 칸이 모두 비었다)
+        if any(_MEANINGFUL_CHAR_RE.search(l["text"]) for l in lines):
             ox, oy = offset
             for l in lines:
                 x1, y1, x2, y2 = l["box"]
