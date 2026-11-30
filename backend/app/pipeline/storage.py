@@ -145,7 +145,7 @@ class DocStorage:
 
     def assist_json(self, kind: str) -> Path:
         """LLM 도우미 결과 파일. kind 는 summary | corrections 만 (경로 조작 방지)."""
-        if kind not in ("summary", "corrections"):
+        if kind not in ("summary", "corrections", "ocr"):
             raise ValueError(kind)
         return self.root / "assist" / f"{kind}.json"
 
