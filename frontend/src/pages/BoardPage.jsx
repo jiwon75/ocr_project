@@ -194,6 +194,10 @@ function BoardList() {
   const [form, setForm] = useState(() => readQuery(params))
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
+  // 체크한 문서 (선택 삭제용). 페이지·검색 조건이 바뀌면 비운다 — 안 보이는 문서가 선택된 채 지워지는 일을 막기 위해서다
+  const [selected, setSelected] = useState(() => new Set())
+  const [deleting, setDeleting] = useState(false)
+  const [notice, setNotice] = useState('')
 
   // 메뉴를 다시 누르거나 뒤로 가기로 주소가 바뀌면 입력칸도 주소의 조건으로 맞춘다
   useEffect(() => {
@@ -222,7 +226,46 @@ function BoardList() {
 
   useEffect(() => {
     load()
+    setSelected(new Set())
   }, [load])
+
+  const items = data?.items ?? []
+  const allChecked = items.length > 0 && items.every((it) => selected.has(it.doc_id))
+  const someChecked = items.some((it) => selected.has(it.doc_id))
+
+  const toggle = (id) =>
+    setSelected((s) => {
+      const next = new Set(s)
+      next.has(id) ? next.delete(id) : next.add(id)
+      return next
+    })
+  // 머리줄 체크박스: 이 페이지 문서를 모두 선택 / 모두 해제
+  const toggleAll = () => setSelected(allChecked ? new Set() : new Set(items.map((it) => it.doc_id)))
+
+  // 선택 삭제: 몇 개·어떤 파일인지 확인창에 보여 주고, 지울 수 없는 문서(변환 중 등)는 건너뛴 결과를 알려 준다
+  const removeSelected = async () => {
+    const picked = items.filter((it) => selected.has(it.doc_id))
+    if (picked.length === 0) return
+    const names = picked.slice(0, 5).map((it) => `· ${it.file_name}`).join('\n') + (picked.length > 5 ? `\n… 외 ${picked.length - 5}개` : '')
+    if (!window.confirm(`${picked.length}개 문서를 삭제할까요?\n\n${names}\n\n원본 파일과 변환 결과가 모두 지워지고 되돌릴 수 없습니다.`)) return
+    setDeleting(true)
+    setError('')
+    try {
+      const res = await api.deleteDocuments(picked.map((it) => it.doc_id))
+      const skipped = res.skipped.map((s) => `${s.file_name}: ${s.reason}`)
+      setNotice(`${res.deleted.length}개 삭제했습니다` + (skipped.length ? ` · ${skipped.length}개 건너뜀` : ''))
+      if (skipped.length) setError(`건너뛴 문서 — ${skipped.join(' / ')}`)
+      setTimeout(() => setNotice(''), 4000)
+      // 이 페이지를 다 지웠으면 앞 페이지로 (빈 페이지가 보이지 않게)
+      if (res.deleted.length === items.length && page > 1) go({ fileName, dateFrom, dateTo }, page - 1)
+      else await load()
+      setSelected(new Set())
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setDeleting(false)
+    }
+  }
 
   const search = (e) => {
     e.preventDefault()
@@ -269,13 +312,35 @@ function BoardList() {
 
       {data && (
         <div className="card">
-          <p className="board-count">
-            전체 <strong>{data.total}</strong>건
-          </p>
+          <div className="board-count board-actions">
+            <span className="grow">
+              전체 <strong>{data.total}</strong>건{selected.size > 0 && <> · <strong>{selected.size}</strong>개 선택</>}
+            </span>
+            {notice && <span className="notice">{notice}</span>}
+            {selected.size > 0 && (
+              <button type="button" onClick={() => setSelected(new Set())} disabled={deleting}>
+                선택 해제
+              </button>
+            )}
+            <button type="button" className="danger" onClick={removeSelected} disabled={selected.size === 0 || deleting} title="체크한 문서의 원본 파일과 변환 결과를 모두 지웁니다 (되돌릴 수 없음)">
+              {deleting ? '삭제 중...' : `선택 삭제${selected.size ? ` (${selected.size})` : ''}`}
+            </button>
+          </div>
           <div className="table-scroll">
             <table className="board-table">
               <thead>
                 <tr>
+                  <th className="check">
+                    <input
+                      type="checkbox"
+                      aria-label="이 페이지 모두 선택"
+                      title="이 페이지 모두 선택"
+                      checked={allChecked}
+                      ref={(el) => el && (el.indeterminate = someChecked && !allChecked)}
+                      onChange={toggleAll}
+                      disabled={items.length === 0 || deleting}
+                    />
+                  </th>
                   <th className="num">번호</th>
                   <th>파일명</th>
                   <th>형식</th>
@@ -287,13 +352,17 @@ function BoardList() {
               <tbody>
                 {data.items.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="empty">
+                    <td colSpan={7} className="empty">
                       조건에 맞는 변환 결과가 없습니다.
                     </td>
                   </tr>
                 )}
                 {data.items.map((item, i) => (
                   <tr key={item.doc_id} onClick={() => open(item.doc_id)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && open(item.doc_id)}>
+                    {/* 체크박스 칸을 눌러도 상세 화면으로 넘어가지 않게 행의 클릭을 막는다 */}
+                    <td className="check" onClick={(e) => e.stopPropagation()}>
+                      <input type="checkbox" aria-label={`${item.file_name} 선택`} checked={selected.has(item.doc_id)} onChange={() => toggle(item.doc_id)} disabled={deleting} />
+                    </td>
                     {/* 번호: 최신 글이 가장 큰 번호 (게시판 관례) */}
                     <td className="num">{data.total - (page - 1) * PAGE_SIZE - i}</td>
                     <td className="title">
