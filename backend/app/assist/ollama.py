@@ -10,6 +10,7 @@ Ollama(내 PC 에서 LLM 을 돌려 주는 프로그램)의 HTTP API 를 부른�
 - 추가 라이브러리 없이 파이썬 기본 urllib 만 쓴다 (설치할 것이 늘지 않게).
 """
 import base64
+import io
 import json
 import threading
 import urllib.error
@@ -106,17 +107,42 @@ def chat(settings, system: str, user: str, json_mode: bool = False) -> str:
     return (res.get("message") or {}).get("content") or ""
 
 
+def shrink_image(image: bytes, max_side: int) -> bytes:
+    """
+    긴 변이 max_side 보다 크면 비율을 유지해 줄인 PNG 를 돌려준다. 작으면 원본 그대로 (0 이면 줄이지 않음).
+    qwen 계열 비전 모델은 이미지 픽셀 수에 비례해 토큰을 써서, 큰 블록은 컨텍스트를 넘기기 때문이다.
+    """
+    if max_side <= 0:
+        return image
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(image)) as img:
+            if max(img.size) <= max_side:
+                return image
+            scale = max_side / max(img.size)
+            small = img.convert("RGB").resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                                              Image.LANCZOS)
+    except OSError:
+        return image  # 열 수 없는 이미지면 그대로 보낸다 (판단은 모델·Ollama 에 맡김)
+    buf = io.BytesIO()
+    small.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def chat_image(settings, system: str, user: str, image: bytes) -> str:
     """이미지 한 장과 지시문을 Ollama 비전 모델(vision_model: OLLAMA_VISION_MODEL, 없으면 OLLAMA_MODEL)에 보내 답변을 받는다."""
     body = {
         "model": vision_model(settings),
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": user, "images": [base64.b64encode(image).decode("ascii")]},
+            {"role": "user", "content": user,
+             "images": [base64.b64encode(shrink_image(image, settings.AI_OCR_MAX_IMAGE_SIDE)).decode("ascii")]},
         ],
         "stream": False,
         "think": False,
-        "options": {"temperature": 0},
+        # num_ctx: 큰 이미지 + 긴 답이 기본 4096 토큰을 넘지 않게 늘린다 (AI_OCR_NUM_CTX)
+        "options": {"temperature": 0, "num_ctx": settings.AI_OCR_NUM_CTX},
     }
     url = settings.OLLAMA_URL.rstrip("/") + "/api/chat"
     with _lock:

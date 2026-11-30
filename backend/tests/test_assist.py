@@ -259,3 +259,62 @@ def test_api_ocr_needs_vision_model_but_summary_does_not(client, tmp_path, monke
     r = client.post(f"{base}/ocr")
     assert r.status_code == 409 and r.json()["detail"] == "비전 모델 없음"
     assert client.post(f"{base}/summary").status_code == 202
+
+
+def test_api_models_shows_effective_models(client, settings, monkeypatch):
+    monkeypatch.setattr(ollama, "status", lambda s: {
+        "enabled": True, "reachable": True, "model": "text-model", "model_available": True,
+        "vision_model": "vision-model", "vision_model_available": False, "message": None})
+    data = client.get("/api/models").json()
+    assert [m["key"] for m in data["ocr"]] == ["LAYOUT_MODEL", "TEXT_DET_MODEL", "TEXT_REC_MODEL_KO",
+                                               "TEXT_REC_MODEL_EN", "TABLE_MODEL"]
+    assert data["ocr"][1]["model"] == settings.TEXT_DET_MODEL
+    assert data["judge"] == {"confidence_threshold": settings.OCR_CONFIDENCE_THRESHOLD,
+                             "confidence_agg": settings.OCR_CONFIDENCE_AGG}
+    text, vision = data["llm"]["items"]
+    assert (text["model"], text["available"]) == ("text-model", True)
+    assert (vision["model"], vision["available"], vision["shared"]) == ("vision-model", False, False)
+
+
+@pytest.mark.parametrize("block, skip_on, skipped", [
+    ({"type": "text", "source": "text-layer"}, True, True),    # 디지털 PDF 글자 → 이미 정확해서 뺌
+    ({"type": "table", "source": "text-layer"}, True, True),
+    ({"type": "image", "source": "text-layer"}, True, False),  # 디지털 PDF 안의 그림은 OCR 로 읽으므로 보냄
+    ({"type": "text", "source": "ocr"}, True, False),          # 스캔 블록은 보냄
+    ({"type": "text", "source": "text-layer"}, False, False),  # 설정을 끄면 예전처럼 모두 보냄
+])
+def test_ai_ocr_skips_text_layer_blocks(settings, block, skip_on, skipped):
+    s = settings.model_copy(update={"AI_OCR_SKIP_TEXT_LAYER": skip_on})
+    assert jobs._skip_text_layer(s, block) is skipped
+
+
+def test_shrink_image_keeps_small_and_shrinks_large():
+    import io
+
+    from PIL import Image
+
+    def png(w, h):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), "white").save(buf, format="PNG")
+        return buf.getvalue()
+
+    small = png(800, 600)
+    assert ollama.shrink_image(small, 1600) is small            # 작으면 그대로
+    big = ollama.shrink_image(png(3000, 4000), 1600)
+    assert Image.open(io.BytesIO(big)).size == (1200, 1600)      # 긴 변 1600, 비율 유지
+    assert ollama.shrink_image(png(3000, 4000), 0) != big          # 0 이면 줄이지 않음
+
+
+def test_chat_image_sends_shrunk_image_and_bigger_context(settings, monkeypatch):
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (3000, 2000), "white").save(buf, format="PNG")
+    sent = {}
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: sent.update(body) or {"message": {"content": "ok"}})
+    ollama.chat_image(settings.model_copy(update={"AI_OCR_MAX_IMAGE_SIDE": 1500, "AI_OCR_NUM_CTX": 8192}), "s", "u", buf.getvalue())
+    img = Image.open(io.BytesIO(base64.b64decode(sent["messages"][1]["images"][0])))
+    assert img.size == (1500, 1000) and sent["options"]["num_ctx"] == 8192

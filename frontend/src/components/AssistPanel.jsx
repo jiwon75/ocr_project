@@ -205,7 +205,10 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
           )}
 
           {jobs.ocr?.state === 'running' && (
-            <p className="muted">AI OCR 처리 중: {jobs.ocr.progress?.done ?? 0} / {jobs.ocr.progress?.total ?? 0} 블록</p>
+            <p className="muted">
+              AI OCR 처리 중: {jobs.ocr.progress?.done ?? 0} / {jobs.ocr.progress?.total ?? 0} 블록
+              {jobs.ocr.skipped_text_layer > 0 && ` (디지털 PDF 글자 블록 ${jobs.ocr.skipped_text_layer}개는 이미 정확해서 제외)`}
+            </p>
           )}
           {jobs.ocr?.state === 'failed' && <p className="error">AI OCR 실패: {jobs.ocr.error}</p>}
           {jobs.ocr?.state === 'done' && (

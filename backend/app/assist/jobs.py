@@ -120,15 +120,18 @@ def _current_ocr_text(block: dict, result: dict) -> str:
 
 def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path, base: dict) -> dict:
     """각 블록 crop을 비전 모델에 보내 재인식 후보를 만든다. 기존 OCR 결과 파일은 수정하지 않는다."""
-    targets = [
+    candidates_blocks = [
         block for block in sorted(structure["blocks"], key=lambda b: b["order"])
         if block.get("type") in OCR_BLOCK_TYPES
         and storage.block_image(block["block_id"]).is_file()
         and results.get(block["block_id"]) is not None
     ]
+    # 디지털 PDF 텍스트 레이어 블록은 이미 정확하므로 보내지 않는다 (AI_OCR_SKIP_TEXT_LAYER). 그림 블록은 OCR 로 읽으므로 보낸다
+    targets = [b for b in candidates_blocks if not _skip_text_layer(settings, b)]
+    skipped = len(candidates_blocks) - len(targets)
     candidates = []
     progress = {"done": 0, "total": len(targets)}
-    write_json(path, {**base, "candidates": candidates, "progress": progress})
+    write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
     for block in targets:
         block_id = block["block_id"]
         original = _current_ocr_text(block, results[block_id])
@@ -149,8 +152,14 @@ def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path
                 candidate["apply_note"] = "AI가 읽은 표의 행·열 수가 원본 표와 달라 표 구조를 보존해 적용할 수 없습니다."
         candidates.append(candidate)
         progress = {"done": len(candidates), "total": len(targets)}
-        write_json(path, {**base, "candidates": candidates, "progress": progress})
-    return {"candidates": candidates, "progress": progress, "total": len(targets)}
+        write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
+    return {"candidates": candidates, "progress": progress, "total": len(targets), "skipped_text_layer": skipped}
+
+
+def _skip_text_layer(settings, block: dict) -> bool:
+    """AI OCR 에서 뺄 블록인지: 디지털 PDF 텍스트 레이어에서 바로 꺼낸 글자 블록 (그림 블록은 제외하지 않음)."""
+    return (getattr(settings, "AI_OCR_SKIP_TEXT_LAYER", True)
+            and block.get("source") == "text-layer" and block.get("type") != "image")
 
 
 def apply_corrections(storage: DocStorage, sids: list[int]) -> dict:

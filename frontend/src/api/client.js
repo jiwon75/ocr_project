@@ -78,6 +78,8 @@ export const api = {
 
   // ---- LLM 도우미 (Ollama) — 선택 기능. 꺼져 있으면 assistStatus 의 message 에 이유가 온다 ----
   assistStatus: () => request('/assist/status'),
+  /** 지금 서버가 쓰는 OCR·LLM 모델 이름 (.env 와 기본값이 합쳐진 실제 값) */
+  models: () => request('/models'),
   assist: (docId) => request(`/documents/${docId}/assist`),
   startAssist: (docId, kind) => request(`/documents/${docId}/assist/${kind}`, { method: 'POST' }),
   applyCorrections: (docId, sids) =>

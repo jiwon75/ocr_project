@@ -887,3 +887,54 @@ select {
   white-space: pre-wrap;
   margin: 0 0 8px;
 }
+
+/* ---------- 모델 정보 (상단 오른쪽) ---------- */
+.model-info {
+  position: relative;
+}
+.model-info-toggle {
+  font-size: 13px;
+  padding: 6px 12px;
+}
+.model-info-toggle.active {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.model-info-card {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: 460px;
+  max-width: 90vw;
+  padding: 12px 16px;
+  background: #fff;
+  border: 1px solid #dee2e6;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+  font-size: 13px;
+}
+.model-info-card h4 {
+  margin: 4px 0 6px;
+  font-size: 13px;
+  color: #495057;
+}
+.model-info-card h4 + table {
+  margin-bottom: 10px;
+}
+.model-info-card table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.model-info-card th {
+  width: 130px;
+  text-align: left;
+  font-weight: 500;
+  color: #868e96;
+  padding: 3px 8px 3px 0;
+  vertical-align: top;
+}
+.model-info-card td {
+  padding: 3px 0;
+  word-break: break-all;
+}
