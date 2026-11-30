@@ -59,3 +59,8 @@ class ApplyCorrectionsRequest(BaseModel):
 class ApplyOcrRequest(BaseModel):
     # 선택한 AI OCR 블록 ID 목록. AI 후보는 원래 OCR 결과와 별도로 저장된다.
     block_ids: list[str] = Field(..., min_length=1, description="AI OCR 결과를 적용할 블록 ID")
+
+
+class StartOcrRequest(BaseModel):
+    # AI OCR 로 보낼 블록을 사용자가 직접 고른다.
+    block_ids: list[str] = Field(..., min_length=1, description="AI OCR 로 다시 읽을 블록 ID")

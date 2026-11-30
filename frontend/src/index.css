@@ -647,6 +647,39 @@ select {
   color: #e67700;
   margin: 6px 0;
 }
+.assist-ocr-targets {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.assist-ocr-targets .row {
+  margin-top: 0;
+}
+.assist-ocr-target-list {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.assist-ocr-target-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+  border-top: 1px solid var(--line);
+}
+.assist-ocr-target-list label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.assist-ocr-target-list label span {
+  overflow-wrap: anywhere;
+}
 .assist-summary {
   background: #f1f8ff;
   border-radius: 8px;

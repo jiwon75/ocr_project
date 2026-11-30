@@ -17,6 +17,9 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
   const [jobs, setJobs] = useState({ summary: null, corrections: null, ocr: null })
   const [checked, setChecked] = useState(new Set())
   const [checkedOcr, setCheckedOcr] = useState(new Set())
+  const [ocrTargets, setOcrTargets] = useState([])
+  const [selectedOcr, setSelectedOcr] = useState(new Set())
+  const [loadingOcrTargets, setLoadingOcrTargets] = useState(true)
   const [open, setOpen] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -29,10 +32,24 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
 
   const refresh = useCallback(async () => setJobs(await api.assist(docId)), [docId])
 
+  const refreshOcrTargets = useCallback(async () => {
+    setLoadingOcrTargets(true)
+    try {
+      const res = await api.ocrTargets(docId)
+      setOcrTargets(res.targets ?? [])
+      setSelectedOcr((previous) => new Set([...previous].filter((id) => res.targets?.some((target) => target.block_id === id))))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setLoadingOcrTargets(false)
+    }
+  }, [docId])
+
   useEffect(() => {
     api.assistStatus().then(setInfo).catch(() => setInfo({ message: 'LLM 도우미 상태를 확인하지 못했습니다.' }))
     refresh().catch(() => {})
-  }, [refresh])
+    refreshOcrTargets()
+  }, [refresh, refreshOcrTargets])
 
   // 실행 중인 작업이 있으면 끝날 때까지 확인한다
   useEffect(() => {
@@ -45,7 +62,11 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
     setError('')
     setNotice('')
     try {
-      const job = await api.startAssist(docId, kind)
+      if (kind === 'ocr' && selectedOcr.size === 0) {
+        setError('AI OCR 로 보낼 블록을 하나 이상 선택해 주세요.')
+        return
+      }
+      const job = await api.startAssist(docId, kind, kind === 'ocr' ? [...selectedOcr] : undefined)
       setJobs((j) => ({ ...j, [kind]: job }))
       if (kind === 'corrections') setChecked(new Set())
       if (kind === 'ocr') setCheckedOcr(new Set())
@@ -92,6 +113,13 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
       return next
     })
 
+  const toggleOcrTarget = (blockId) =>
+    setSelectedOcr((previous) => {
+      const next = new Set(previous)
+      next.has(blockId) ? next.delete(blockId) : next.add(blockId)
+      return next
+    })
+
   const applyOcr = async () => {
     setBusy(true)
     setError('')
@@ -128,6 +156,40 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
         <>
           {info && !usable && <p className="assist-off">{info.message}</p>}
           {info && usable && !visionUsable && info.vision_message && <p className="assist-off">{info.vision_message}</p>}
+          <div className="assist-ocr-targets">
+            <div className="row">
+              <strong>AI OCR에 보낼 블록 선택</strong>
+              <button
+                onClick={() => setSelectedOcr(selectedOcr.size === ocrTargets.length ? new Set() : new Set(ocrTargets.map((target) => target.block_id)))}
+                disabled={loadingOcrTargets || ocrTargets.length === 0 || isRunning(jobs.ocr)}
+              >
+                {selectedOcr.size === ocrTargets.length && selectedOcr.size > 0 ? '선택 해제' : '모두 선택'}
+              </button>
+              <small className="muted">{selectedOcr.size} / {ocrTargets.length}개 선택</small>
+            </div>
+            {loadingOcrTargets ? (
+              <p className="muted">AI OCR 대상 블록을 불러오는 중...</p>
+            ) : ocrTargets.length === 0 ? (
+              <p className="muted">AI OCR에 보낼 수 있는 블록 이미지가 없습니다.</p>
+            ) : (
+              <ul className="assist-ocr-target-list">
+                {ocrTargets.map((target) => (
+                  <li key={target.block_id}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={selectedOcr.has(target.block_id)}
+                        disabled={isRunning(jobs.ocr)}
+                        onChange={() => toggleOcrTarget(target.block_id)}
+                      />
+                      <span>{target.block_id} · {target.page}쪽 · {target.type}</span>
+                    </label>
+                    <button className="link" onClick={() => onSelectBlock(target.block_id)} title="이 블록으로 이동">보기</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <div className="row">
             <button onClick={() => start('summary')} disabled={!usable || isRunning(summary)}>
               {isRunning(summary) ? '요약 중...' : summary?.state === 'done' ? '요약 다시 만들기' : '요약 만들기'}
@@ -135,14 +197,14 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
             <button onClick={() => start('corrections')} disabled={!usable || isRunning(corrections)}>
               {isRunning(corrections) ? '오타 찾는 중...' : '오타 교정 제안'}
             </button>
-            <button className="primary" onClick={() => start('ocr')} disabled={!visionUsable || isRunning(jobs.ocr)}>
+            <button className="primary" onClick={() => start('ocr')} disabled={!visionUsable || loadingOcrTargets || selectedOcr.size === 0 || isRunning(jobs.ocr)}>
               {isRunning(jobs.ocr) ? 'AI가 이미지 읽는 중...' : jobs.ocr?.state === 'done' ? 'AI OCR 다시 맡기기' : 'AI한테 OCR 맡기기'}
             </button>
             {(isRunning(summary) || isRunning(corrections) || isRunning(jobs.ocr)) && (
               <small className="muted">처음 실행은 모델을 불러오느라 1~3분 걸릴 수 있습니다</small>
             )}
           </div>
-          <small className="muted">AI OCR은 블록 이미지를 차례로 다시 읽습니다. 블록 수에 따라 오래 걸릴 수 있으며, 선택한 결과만 적용돼요.</small>
+          <small className="muted">선택한 블록 이미지만 AI가 다시 읽습니다. 결과는 비교 후 적용할 수 있어요.</small>
 
           {summary?.state === 'failed' && <p className="error">요약 실패: {summary.error}</p>}
           {summary?.state === 'done' && (

@@ -49,7 +49,7 @@ def model_for(settings, kind: str) -> str:
     return ollama.vision_model(settings) if kind == "ocr" else settings.OLLAMA_MODEL
 
 
-def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
+def start(settings, storage: DocStorage, file_name: str, kind: str, block_ids: list[str] | None = None) -> bool:
     """작업을 시작한다. 같은 문서의 같은 작업이 이미 돌고 있으면 False."""
     key = (storage.doc_id, kind)
     with _running_lock:
@@ -57,13 +57,14 @@ def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
             return False
         _running.add(key)
     write_json(storage.assist_json(kind), {"state": "running", "model": model_for(settings, kind), "started_at": now(),
-                                           "finished_at": None, "error": None})
-    thread = threading.Thread(target=_run, args=(settings, storage, file_name, kind), daemon=True, name=f"assist-{kind}")
+                                           "finished_at": None, "error": None,
+                                           **({"requested_block_ids": block_ids} if kind == "ocr" else {})})
+    thread = threading.Thread(target=_run, args=(settings, storage, file_name, kind, block_ids), daemon=True, name=f"assist-{kind}")
     thread.start()
     return True
 
 
-def _run(settings, storage: DocStorage, file_name: str, kind: str) -> None:
+def _run(settings, storage: DocStorage, file_name: str, kind: str, block_ids: list[str] | None = None) -> None:
     ctx = log_ctx(storage.doc_id, file_name, f"assist_{kind}")
     path = storage.assist_json(kind)
     base = read_json(path) or {}
@@ -81,7 +82,7 @@ def _run(settings, storage: DocStorage, file_name: str, kind: str) -> None:
             out = core.suggest_corrections(chat, units, settings.LLM_CHUNK_CHARS, settings.LLM_CORRECTION_MIN_SIMILARITY)
             out["units"] = len(units)
         else:
-            out = _run_ocr(settings, storage, structure, results, path, base)
+            out = _run_ocr(settings, storage, structure, results, path, base, block_ids or [])
         write_json(path, {**base, **out, "state": "done", "finished_at": now()})
         logger.info(f"LLM {kind} 완료 ({model_for(settings, kind)}, 청크 {out.get('chunks')}개)", extra=ctx)
     except ollama.LLMError as e:
@@ -118,17 +119,33 @@ def _current_ocr_text(block: dict, result: dict) -> str:
     return str(result.get("raw_text") or result.get("text") or "")
 
 
-def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path, base: dict) -> dict:
+def ocr_targets(settings, storage: DocStorage) -> list[dict]:
+    """AI OCR 에 보낼 수 있는 블록 목록. 화면 선택과 실행 검증이 같은 기준을 쓴다."""
+    structure = load_structure(storage)
+    if structure is None:
+        return []
+    results = load_results(storage, structure)
+    targets = []
+    for block in sorted(structure["blocks"], key=lambda b: b["order"]):
+        block_id = block["block_id"]
+        if (block.get("type") not in OCR_BLOCK_TYPES
+                or not storage.block_image(block_id).is_file()
+                or results.get(block_id) is None
+                or _skip_text_layer(settings, block)):
+            continue
+        targets.append({"block_id": block_id, "page": block.get("page"), "type": block.get("type"), "order": block.get("order")})
+    return targets
+
+
+def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path, base: dict,
+             block_ids: list[str] | None = None) -> dict:
     """각 블록 crop을 비전 모델에 보내 재인식 후보를 만든다. 기존 OCR 결과 파일은 수정하지 않는다."""
-    candidates_blocks = [
-        block for block in sorted(structure["blocks"], key=lambda b: b["order"])
-        if block.get("type") in OCR_BLOCK_TYPES
-        and storage.block_image(block["block_id"]).is_file()
-        and results.get(block["block_id"]) is not None
-    ]
-    # 디지털 PDF 텍스트 레이어 블록은 이미 정확하므로 보내지 않는다 (AI_OCR_SKIP_TEXT_LAYER). 그림 블록은 OCR 로 읽으므로 보낸다
-    targets = [b for b in candidates_blocks if not _skip_text_layer(settings, b)]
-    skipped = len(candidates_blocks) - len(targets)
+    eligible_ids = {item["block_id"] for item in ocr_targets(settings, storage)}
+    # 비교 스크립트에서 기존처럼 전체 대상 처리를 쓸 수 있도록 생략 시 전체를 선택한다.
+    wanted = set(block_ids) if block_ids is not None else eligible_ids
+    targets = [block for block in sorted(structure["blocks"], key=lambda b: b["order"])
+               if block["block_id"] in wanted and block["block_id"] in eligible_ids]
+    skipped = len(wanted - eligible_ids)
     candidates = []
     progress = {"done": 0, "total": len(targets)}
     write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
