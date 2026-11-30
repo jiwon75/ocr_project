@@ -60,7 +60,12 @@ def start_assist(request: Request, doc_id: str, kind: str):
     storage = _storage(request, doc_id)
     _ensure_editable(request, storage, doc_id)
     info = ollama.status(settings)
-    if not (info["reachable"] and info["model_available"]):
+    if not info["reachable"]:
+        raise HTTPException(409, info["message"])
+    # AI OCR 은 비전 모델(OLLAMA_VISION_MODEL, 비어 있으면 OLLAMA_MODEL)이, 요약·교정은 OLLAMA_MODEL 이 설치돼 있어야 한다
+    if kind == "ocr" and not info.get("vision_model_available", info["model_available"]):
+        raise HTTPException(409, info.get("vision_message") or info["message"])
+    if kind != "ocr" and not info["model_available"]:
         raise HTTPException(409, info["message"])
     row = _file_row(request, doc_id)
     if not jobs.start(settings, storage, row["file_name"], kind):

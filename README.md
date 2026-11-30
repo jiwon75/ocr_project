@@ -227,6 +227,7 @@ ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.c
 | `LLM_ENABLED` | true | false 면 도우미를 끈다 |
 | `OLLAMA_URL` | http://localhost:11434 | Ollama 주소 |
 | `OLLAMA_MODEL` | gemma4:e2b | 저사양 PC(GPU 사용 불가) 실험값, 아직 측정 전. 원래 값 gemma4:e4b 는 RTX 2060 PC 에서 요약 4~5초, 교정 3~40초. 첫 요청은 모델 로딩으로 1~3분 |
+| `OLLAMA_VISION_MODEL` | (비어 있음) | AI OCR 에만 쓸 비전 모델. 비우면 `OLLAMA_MODEL` 을 같이 씀. 요약·교정과 이미지 읽기를 다른 모델로 나눌 때 사용 (예: `qwen3-vl:4b`) |
 | `OLLAMA_TIMEOUT_SEC` | 300 | 요청 하나 최대 대기 시간 |
 | `LLM_CHUNK_CHARS` | 2500 | 긴 문서를 이 글자 수씩 나눠 보낸다 (요약은 부분 요약 → 합치기) |
 | `LLM_CORRECTION_MIN_SIMILARITY` | 0.6 | 교정 제안이 원래 글자와 (자모 기준) 이만큼 닮아야 받아 준다 |

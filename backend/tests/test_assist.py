@@ -219,3 +219,43 @@ def test_api_summary_and_corrections_flow(client, settings, tmp_path, monkeypatc
     assert r.json()["corrections"]["suggestions"][0]["applied"] is True
     assert "첫 번째 문장입니다." in client.get(f"/api/documents/{doc['doc_id']}/result").text
     assert client.post(f"{base}/corrections/apply", json={"sids": []}).status_code == 422
+
+
+# ---- 비전 모델 나누기 (OLLAMA_VISION_MODEL) ----
+
+def test_vision_model_falls_back_to_main_model(settings):
+    assert ollama.vision_model(settings.model_copy(update={"OLLAMA_VISION_MODEL": ""})) == settings.OLLAMA_MODEL
+    split = settings.model_copy(update={"OLLAMA_VISION_MODEL": " qwen3-vl:4b "})
+    assert ollama.vision_model(split) == "qwen3-vl:4b"
+    assert jobs.model_for(split, "ocr") == "qwen3-vl:4b"
+    assert jobs.model_for(split, "summary") == jobs.model_for(split, "corrections") == split.OLLAMA_MODEL
+
+
+def test_chat_uses_main_model_and_chat_image_uses_vision_model(settings, monkeypatch):
+    split = settings.model_copy(update={"OLLAMA_MODEL": "text-model", "OLLAMA_VISION_MODEL": "vision-model"})
+    sent = []
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: sent.append(body["model"]) or {"message": {"content": "ok"}})
+    ollama.chat(split, "s", "u")
+    ollama.chat_image(split, "s", "u", b"img")
+    assert sent == ["text-model", "vision-model"]
+
+
+def test_status_reports_vision_model_separately(settings, monkeypatch):
+    split = settings.model_copy(update={"LLM_ENABLED": True, "OLLAMA_MODEL": "text-model", "OLLAMA_VISION_MODEL": "vision-model"})
+    monkeypatch.setattr(ollama, "_request", lambda url, body, timeout: {"models": [{"name": "text-model:latest"}]})
+    info = ollama.status(split)
+    assert info["model_available"] is True and info["message"] is None
+    assert info["vision_model"] == "vision-model" and info["vision_model_available"] is False
+    assert "ollama pull vision-model" in info["vision_message"]
+
+
+def test_api_ocr_needs_vision_model_but_summary_does_not(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(ollama, "status", lambda s: {"reachable": True, "model_available": True, "message": None,
+                                                     "vision_model_available": False, "vision_message": "비전 모델 없음"})
+    monkeypatch.setattr(ollama, "chat", lambda s, system, user, json_mode=False: "가짜 요약입니다.")
+    doc = _upload(client, samples.make_fake_page(tmp_path / "p.png"))
+    _wait(client, doc["doc_id"])
+    base = f"/api/documents/{doc['doc_id']}/assist"
+    r = client.post(f"{base}/ocr")
+    assert r.status_code == 409 and r.json()["detail"] == "비전 모델 없음"
+    assert client.post(f"{base}/summary").status_code == 202

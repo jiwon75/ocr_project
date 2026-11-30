@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     # 맥에서는 Ollama 기본 gemma4 가 JSON 모드를 지원하지 않아 교정이 실패한다 → 맥은 .env 에 GGUF 버전을 적는다
     # (예: hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M)
     OLLAMA_MODEL: str = "gemma4:e2b"
+    # AI OCR(블록 이미지 다시 읽기)에만 쓸 비전 모델. 비워 두면 OLLAMA_MODEL 을 같이 쓴다 (지금까지와 같은 동작).
+    # 요약·교정은 글 잘 쓰는 모델(OLLAMA_MODEL), 이미지 읽기는 이미지 전용으로 학습된 모델(예: qwen3-vl:4b)로 나눠 보기 위한 설정.
+    # 저사양 PC 에서는 두 모델을 번갈아 쓸 때마다 메모리에 다시 올리느라 1~3분 걸릴 수 있다
+    OLLAMA_VISION_MODEL: str = ""
     # 요청 하나를 기다려 줄 최대 시간(초). 첫 요청은 모델을 GPU/메모리에 올리느라 1~3분 걸릴 수 있다
     OLLAMA_TIMEOUT_SEC: int = 300
     # 긴 문서는 이 글자 수 단위로 나눠 LLM 에 보낸다 (한 번에 너무 많이 보내면 느려지고 뒷부분을 놓친다)

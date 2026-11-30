@@ -33,13 +33,28 @@ def _request(url: str, body: dict | None, timeout: float) -> dict:
         return json.loads(res.read().decode("utf-8"))
 
 
+def vision_model(settings) -> str:
+    """AI OCR 에 쓸 모델. OLLAMA_VISION_MODEL 이 비어 있으면 요약·교정과 같은 OLLAMA_MODEL."""
+    return (settings.OLLAMA_VISION_MODEL or "").strip() or settings.OLLAMA_MODEL
+
+
+def _installed(wanted: str, models: list[str]) -> bool:
+    # "gemma4" 처럼 태그 없이 적으면 Ollama 는 "gemma4:latest" 로 본다
+    return any(name in (wanted, f"{wanted}:latest") for name in models)
+
+
 def status(settings) -> dict:
     """
     LLM 도우미를 쓸 수 있는지 알려 준다. 오류를 던지지 않는다.
-    돌려주는 값: {"enabled", "reachable", "model", "model_available", "models", "message"}
+    돌려주는 값: {"enabled", "reachable", "model", "model_available", "vision_model", "vision_model_available",
+                 "models", "message", "vision_message"}
+    - model / model_available        : 요약·교정용 (OLLAMA_MODEL)
+    - vision_model / ..._available   : AI OCR 용 (OLLAMA_VISION_MODEL, 비어 있으면 model 과 같음)
     """
+    vmodel = vision_model(settings)
     info = {"enabled": settings.LLM_ENABLED, "reachable": False, "model": settings.OLLAMA_MODEL,
-            "model_available": False, "models": [], "message": None}
+            "model_available": False, "vision_model": vmodel, "vision_model_available": False,
+            "models": [], "message": None, "vision_message": None}
     if not settings.LLM_ENABLED:
         info["message"] = "LLM 도우미가 꺼져 있습니다 (.env 의 LLM_ENABLED)."
         return info
@@ -51,10 +66,13 @@ def status(settings) -> dict:
     info["reachable"] = True
     info["models"] = [m.get("name") for m in tags.get("models", [])]
     wanted = settings.OLLAMA_MODEL
-    # "gemma4" 처럼 태그 없이 적으면 Ollama 는 "gemma4:latest" 로 본다
-    info["model_available"] = any(name in (wanted, f"{wanted}:latest") for name in info["models"])
+    info["model_available"] = _installed(wanted, info["models"])
     if not info["model_available"]:
         info["message"] = f"모델 {wanted} 이(가) 설치되어 있지 않습니다. 터미널에서 `ollama pull {wanted}` 를 실행해 주세요."
+    info["vision_model_available"] = _installed(vmodel, info["models"])
+    if not info["vision_model_available"]:
+        info["vision_message"] = (f"AI OCR 모델 {vmodel} 이(가) 설치되어 있지 않습니다. "
+                                  f"터미널에서 `ollama pull {vmodel}` 를 실행해 주세요.")
     return info
 
 
@@ -89,9 +107,9 @@ def chat(settings, system: str, user: str, json_mode: bool = False) -> str:
 
 
 def chat_image(settings, system: str, user: str, image: bytes) -> str:
-    """이미지 한 장과 지시문을 Ollama 비전 모델에 보내 답변을 받는다."""
+    """이미지 한 장과 지시문을 Ollama 비전 모델(vision_model: OLLAMA_VISION_MODEL, 없으면 OLLAMA_MODEL)에 보내 답변을 받는다."""
     body = {
-        "model": settings.OLLAMA_MODEL,
+        "model": vision_model(settings),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user, "images": [base64.b64encode(image).decode("ascii")]},

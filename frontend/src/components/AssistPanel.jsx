@@ -23,6 +23,9 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
   const [notice, setNotice] = useState('')
 
   const usable = info?.reachable && info?.model_available
+  // AI OCR 은 비전 모델(OLLAMA_VISION_MODEL)을 따로 쓸 수 있다. 예전 백엔드처럼 값이 없으면 요약·교정과 같게 본다
+  const visionUsable = info?.reachable && (info?.vision_model_available ?? info?.model_available)
+  const separateVision = info?.vision_model && info.vision_model !== info.model
 
   const refresh = useCallback(async () => setJobs(await api.assist(docId)), [docId])
 
@@ -115,7 +118,7 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
   return (
     <section className="assist card">
       <header className="row">
-        <strong className="grow">AI 도우미 {info?.model && <small className="muted">({info.model})</small>}</strong>
+        <strong className="grow">AI 도우미 {info?.model && <small className="muted">({info.model}{separateVision ? ` · 이미지: ${info.vision_model}` : ''})</small>}</strong>
         <button className="link" onClick={() => setOpen((v) => !v)}>
           {open ? '접기' : '펼치기'}
         </button>
@@ -124,6 +127,7 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
       {open && (
         <>
           {info && !usable && <p className="assist-off">{info.message}</p>}
+          {info && usable && !visionUsable && info.vision_message && <p className="assist-off">{info.vision_message}</p>}
           <div className="row">
             <button onClick={() => start('summary')} disabled={!usable || isRunning(summary)}>
               {isRunning(summary) ? '요약 중...' : summary?.state === 'done' ? '요약 다시 만들기' : '요약 만들기'}
@@ -131,7 +135,7 @@ export default function AssistPanel({ docId, onApplied, onSelectBlock }) {
             <button onClick={() => start('corrections')} disabled={!usable || isRunning(corrections)}>
               {isRunning(corrections) ? '오타 찾는 중...' : '오타 교정 제안'}
             </button>
-            <button className="primary" onClick={() => start('ocr')} disabled={!usable || isRunning(jobs.ocr)}>
+            <button className="primary" onClick={() => start('ocr')} disabled={!visionUsable || isRunning(jobs.ocr)}>
               {isRunning(jobs.ocr) ? 'AI가 이미지 읽는 중...' : jobs.ocr?.state === 'done' ? 'AI OCR 다시 맡기기' : 'AI한테 OCR 맡기기'}
             </button>
             {(isRunning(summary) || isRunning(corrections) || isRunning(jobs.ocr)) && (

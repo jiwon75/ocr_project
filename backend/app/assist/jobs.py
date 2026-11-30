@@ -44,6 +44,11 @@ def is_running(doc_id: str, kind: str) -> bool:
         return (doc_id, kind) in _running
 
 
+def model_for(settings, kind: str) -> str:
+    """작업 종류별로 쓰는 모델 이름. AI OCR 만 비전 모델(OLLAMA_VISION_MODEL)을 따로 쓸 수 있다."""
+    return ollama.vision_model(settings) if kind == "ocr" else settings.OLLAMA_MODEL
+
+
 def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
     """작업을 시작한다. 같은 문서의 같은 작업이 이미 돌고 있으면 False."""
     key = (storage.doc_id, kind)
@@ -51,7 +56,7 @@ def start(settings, storage: DocStorage, file_name: str, kind: str) -> bool:
         if key in _running:
             return False
         _running.add(key)
-    write_json(storage.assist_json(kind), {"state": "running", "model": settings.OLLAMA_MODEL, "started_at": now(),
+    write_json(storage.assist_json(kind), {"state": "running", "model": model_for(settings, kind), "started_at": now(),
                                            "finished_at": None, "error": None})
     thread = threading.Thread(target=_run, args=(settings, storage, file_name, kind), daemon=True, name=f"assist-{kind}")
     thread.start()
@@ -78,7 +83,7 @@ def _run(settings, storage: DocStorage, file_name: str, kind: str) -> None:
         else:
             out = _run_ocr(settings, storage, structure, results, path, base)
         write_json(path, {**base, **out, "state": "done", "finished_at": now()})
-        logger.info(f"LLM {kind} 완료 ({settings.OLLAMA_MODEL}, 청크 {out.get('chunks')}개)", extra=ctx)
+        logger.info(f"LLM {kind} 완료 ({model_for(settings, kind)}, 청크 {out.get('chunks')}개)", extra=ctx)
     except ollama.LLMError as e:
         latest = read_json(path) or base
         write_json(path, {**latest, "state": "failed", "finished_at": now(), "error": str(e)})
