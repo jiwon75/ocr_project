@@ -149,3 +149,39 @@ def test_survey_labels_are_fixed_only_for_survey_scales():
     assert fix_survey_labels(["보동", "DE 부격절", "적절"]) == ["보통", "매우 부적절", "적절"]
     # 응답 척도가 아닌 이름(지역 등)은 건드리지 않는다
     assert fix_survey_labels(["서울", "부산", "보도"]) == [None, None, None]
+
+
+def test_layout_rereads_text_group_that_is_a_pie():
+    """그림 전체를 읽을 때 원그래프 숫자 하나를 못 읽어(합 ≠ 100) 글 묶음으로 남은 것을, 묶음만 다시 읽어 원그래프로 만든다."""
+    from app.pipeline.layout import split_chart_infographics
+
+    lines, img = _survey()
+    canvas = np.full((520, 560, 3), 230, np.uint8)
+    canvas[:300] = img
+    good = [_line(t, [b[0], b[1] + 300, b[2], b[3] + 300]) for t, b in [
+        ("MBC의 출연금지 조치는?", [390, 0, 530, 16]), ("의견없음2.4", [470, 24, 530, 40]), ("적절", [395, 40, 425, 56]),
+        ("11,9", [395, 56, 425, 72]), ("보통", [380, 80, 410, 96]), ("16.7", [380, 96, 410, 112]),
+        ("100%", [430, 100, 460, 116]), ("매우", [480, 90, 505, 106]), ("부적절", [478, 106, 515, 122]),
+        ("47.6", [480, 122, 515, 138]), ("부적절", [400, 140, 435, 156]), ("21.4", [400, 156, 435, 172])]]
+    bad = [dict(l, text="l1g") if l["text"] == "11,9" else l for l in good]  # 그림 전체를 읽을 때는 못 읽었다
+    ox, oy = min(l["box"][0] for l in good), min(l["box"][1] for l in good)
+    local = [dict(l, box=[l["box"][0] - ox, l["box"][1] - oy, l["box"][2] - ox, l["box"][3] - oy]) for l in good]
+
+    class Engines:
+        def __init__(self):
+            self.last = []
+
+        def detect_text(self, crop):
+            self.last = lines + bad if crop.shape == canvas.shape else local
+            return [l["box"] for l in self.last]
+
+        def recognize(self, images, language):
+            return [{"text": l["text"], "confidence": l["confidence"]} for l in self.last]
+
+    chart = {"type": "image", "label": "chart", "score": 0.7, "bbox": [0, 0, 560, 520], "source": "ocr"}
+    out = split_chart_infographics(Engines(), canvas, [chart], "auto", 0.5)
+    pies = [b for b in out if b.get("chart_kind") == "pie"]
+    assert len(pies) == 2
+    second = next(p for p in pies if p["bbox"][1] >= 290)
+    assert sorted(_named_rows(second["chart_table"])) == sorted([["의견 없음", "2.4"], ["적절", "11.9"], ["보통", "16.7"],
+                                                                 ["매우 부적절", "47.6"], ["부적절", "21.4"]])

@@ -412,7 +412,7 @@ def split_chart_infographics(engines, page_rgb: np.ndarray, blocks: list[dict], 
     그래프 블록에는 값 표(chart_table)를 미리 만들어 두고, 제목·설명·범례 글자는 글 블록으로 둔다 (charts.py).
     그래프가 2개 미만이면 지금처럼 그림 하나로 둔다.
     """
-    from app.pipeline.charts import parse_infographic
+    from app.pipeline.charts import parse_infographic, parse_pie
 
     out = []
     for b in blocks:
@@ -438,6 +438,14 @@ def split_chart_infographics(engines, page_rgb: np.ndarray, blocks: list[dict], 
         texts = [p["bbox"] for p in parts if p["kind"] == "text"]
         if texts:
             for g in _group_boxes(texts, 0.6, _median_height(texts)):
+                # 그림 전체를 읽을 때 놓친 원그래프(숫자를 "11,9" 처럼 다르게 읽어 합이 100 이 안 된 것)가 글 묶음으로 남을 수 있다.
+                # 묶음만 잘라 다시 읽어 원그래프면 그래프 블록으로 둔다
+                gx0, gy0, gx1, gy1 = (int(round(v)) for v in g)
+                sub = crop[max(0, gy0):max(0, gy1), max(0, gx0):max(0, gx1)]
+                pie = parse_pie(_ocr_region(engines, sub, language), threshold) if sub.size and gy1 - gy0 > 0 else None
+                if pie is not None:
+                    out.append({**b, "bbox": page_box(g), "chart_kind": "pie", "chart_table": pie, "split_from": b["bbox"]})
+                    continue
                 out.append({"type": "text", "label": "chart_text", "score": None, "bbox": page_box(g),
                             "source": b["source"], "split_from": b["bbox"]})
     return out

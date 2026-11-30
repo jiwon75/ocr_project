@@ -139,7 +139,8 @@ def _bar_groups(tokens, img, bg, lh):
     nums = [t for t in tokens if t["kind"] == "num"]
     claimed: set[int] = set()
     groups = []
-    for row in _rows([t for t in tokens if _is_label(t)]):
+    # 막대 밑 항목 이름은 짧다. 긴 글자 줄(원그래프 질문 등)은 항목이 아니다
+    for row in _rows([t for t in tokens if _is_label(t) and len(t["text"]) <= 10]):
         top = min(t["box"][1] for t in row)
         free = [n for n in nums if id(n) not in claimed and n["box"][3] <= top + 2]
         centers = [_cx(t) for t in row]
@@ -218,11 +219,12 @@ def _run_name(n, by_line):
     return None
 
 
-def _pies(tokens, claimed, lh):
-    """막대에 안 들어간 숫자를 가까운 것끼리 묶고, 합이 100 근처인 묶음을 원그래프로 본다."""
+def _pies(tokens, claimed, lh, single=False):
+    """막대에 안 들어간 숫자를 가까운 것끼리 묶고, 합이 100 근처인 묶음을 원그래프로 본다.
+    single: 원그래프 하나만 있는 블록 — 숫자를 모두 한 묶음으로 본다."""
     free = [t for t in tokens if t["kind"] == "num" and id(t) not in claimed]
-    clusters: list[list[dict]] = []
-    for t in free:
+    clusters: list[list[dict]] = [free] if single else []
+    for t in ([] if single else free):
         near = [c for c in clusters if any(abs(_cx(t) - _cx(o)) <= 6 * lh and abs(_cy(t) - _cy(o)) <= 6 * lh for o in c)]
         merged = [t] + [o for c in near for o in c]
         clusters = [c for c in clusters if c not in near] + [merged]
@@ -348,6 +350,51 @@ def _min_conf(ts):
     return min(confs) if confs else None
 
 
+def _pie_table(p, threshold):
+    """원그래프 → 표 (| 항목 | 비율 |), 위 질문은 head_text."""
+    cells = [_cell(0, 0, "항목", None, threshold), _cell(0, 1, "비율", None, threshold)]
+    names = [" ".join(w["text"] for w in ws) for ws, _ in p["items"]]
+    for r, ((ws, n), name, fixed) in enumerate(zip(p["items"], names, fix_survey_labels(names)), start=1):
+        cell = _cell(r, 0, name, _min_conf(ws), threshold)
+        if fixed:
+            cell.update(text=fixed, status="done")
+            cell.pop("uncertain_text", None)
+            if fixed != name:
+                cell["corrected"] = True
+        cells.append(cell)
+        value = _cell(r, 1, n["text"], n.get("confidence"), threshold)
+        if value["text"]:
+            value["text"] = n["text"].replace(",", ".")  # 합이 100 이 되는 것을 확인한 소수점 쉼표
+        cells.append(value)
+    table = {"n_rows": len(p["items"]) + 1, "n_cols": 2, "cells": cells}
+    if p["title"]:
+        text = " ".join(t["text"] for t in sorted(p["title"], key=lambda t: (_cy(t), _cx(t))))
+        table["head_text"] = [{"text": text, "raw_text": text, "confidence": _min_conf(p["title"]), "status": "done",
+                               "failure_reason": None}]
+    return table
+
+
+def parse_pie(lines: list[dict], threshold: float) -> dict | None:
+    """
+    글 블록으로 잡힌 원그래프 하나(그림 분할 때 그래프로 못 잡혀 글로 남은 것)의 OCR 줄 → 표. 원그래프가 아니면 None.
+    가운데 "100%" 가 있거나 값이 3개 이상이고, 값마다 이름이 있고, 줄이 대부분 짧을 때(문장이 아닐 때)만 본다.
+    """
+    tokens = tokenize(lines)
+    if not tokens:
+        return None
+    heights = sorted(t["box"][3] - t["box"][1] for t in tokens)
+    lh = heights[len(heights) // 2]
+    pies = _pies(tokens, set(), lh, single=True)
+    if len(pies) != 1:
+        return None
+    p = pies[0]
+    if not (p["centre"] or len(p["items"]) >= 3) or not all(ws for ws, _ in p["items"]):
+        return None
+    if sum(len(l.get("text") or "") <= 12 for l in lines) * 2 < len(lines):
+        return None
+    return _pie_table(p, threshold)
+
+
 def parse_infographic(lines: list[dict], img: np.ndarray | None, threshold: float) -> list[dict] | None:
     """
     그림 속 OCR 줄(그림 좌표) → 부분 목록. 그래프가 2개 미만이면 None (나누지 않는다).
@@ -385,26 +432,7 @@ def parse_infographic(lines: list[dict], img: np.ndarray | None, threshold: floa
         used |= {id(t) for t in ts} | {id(t["parent"]) for t in ts if "parent" in t}
         box = _union([t["box"] for t in ts])
         box = [box[0] - lh, box[1] - 0.5 * lh, box[2] + lh, box[3] + 0.5 * lh]
-        cells = [_cell(0, 0, "항목", None, threshold), _cell(0, 1, "비율", None, threshold)]
-        names = [" ".join(w["text"] for w in ws) for ws, _ in p["items"]]
-        for r, ((ws, n), name, fixed) in enumerate(zip(p["items"], names, fix_survey_labels(names)), start=1):
-            cell = _cell(r, 0, name, _min_conf(ws), threshold)
-            if fixed:
-                cell.update(text=fixed, status="done")
-                cell.pop("uncertain_text", None)
-                if fixed != name:
-                    cell["corrected"] = True
-            cells.append(cell)
-            value = _cell(r, 1, n["text"], n.get("confidence"), threshold)
-            if value["text"]:
-                value["text"] = n["text"].replace(",", ".")  # 합이 100 이 되는 것을 확인한 소수점 쉼표
-            cells.append(value)
-        table = {"n_rows": len(p["items"]) + 1, "n_cols": 2, "cells": cells}
-        if p["title"]:
-            text = " ".join(t["text"] for t in sorted(p["title"], key=lambda t: (_cy(t), _cx(t))))
-            table["head_text"] = [{"text": text, "raw_text": text, "confidence": _min_conf(p["title"]), "status": "done",
-                                   "failure_reason": None}]
-        parts.append({"kind": "pie", "bbox": box, "table": table})
+        parts.append({"kind": "pie", "bbox": box, "table": _pie_table(p, threshold)})
     # 남은 글자(그림 제목·설명·범례·로고 글자)는 줄 단위 상자로 넘긴다. 묶기는 layout 이 한다
     chart_boxes = [p["bbox"] for p in parts]
     rest = [t for t in tokens if id(t) not in used and t["kind"] != "pct"
