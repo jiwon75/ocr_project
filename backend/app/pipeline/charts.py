@@ -19,11 +19,11 @@ import re
 
 import numpy as np
 
-_NUM = r"[+-]?\d+(?:\.\d+)?"
-_NUM_ONLY_RE = re.compile(rf"^(?:{_NUM}\s*)+$")
-_TRAILING_NUM_RE = re.compile(rf"^(.*?[^\d\s.+-])\s*({_NUM})$")
-_PERCENT_RE = re.compile(r"^\d+(?:\.\d+)?%$")
+_NUM = r"[+-]?\d+(?:[.,]\d+)?"  # "11,9" 처럼 쉼표 소수점도 숫자
+_NUM_RE = re.compile(rf"^{_NUM}%?$")
+_CHUNK_TRAIL_RE = re.compile(rf"^(.*?[^\d\s.,+-])({_NUM}%?)$")
 _LETTER_RE = re.compile(r"[A-Za-z가-힣]")
+_HANGUL_RE = re.compile(r"[가-힣]")
 
 
 def _cx(t):
@@ -46,29 +46,57 @@ def _piece(line, text, start, end, kind):
             "box": [x0 + (x1 - x0) * start / n, y0, x0 + (x1 - x0) * end / n, y1], "line": line}
 
 
+def _value(t) -> float:
+    return float(t["text"].rstrip("%").replace(",", "."))
+
+
+def _chunk_spans(text: str) -> list[tuple[int, int, str]]:
+    """띄어쓰기 단위로 숫자/가운데표시(100%)/글자를 가른다.
+    붙어 읽힌 "의견없음2.4", "적절2.4" 는 이름 + 숫자로 나눈다 (줄 끝이거나 소수일 때만. "KBS1", "2TV" 는 글자로 둔다)."""
+    chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    spans = []
+    for i, (s, e) in enumerate(chunks):
+        c = text[s:e]
+        if _NUM_RE.match(c):
+            spans.append((s, e, "pct" if c.endswith("%") and _value({"text": c}) == 100 else "num"))
+        elif ((m := _CHUNK_TRAIL_RE.match(c)) and _LETTER_RE.search(m.group(1))
+              and (i == len(chunks) - 1 or re.search(r"[.,]", m.group(2)))):
+            spans += [(s, s + m.end(1), "word"), (s + m.start(2), e, "num")]
+        else:
+            spans.append((s, e, "word"))
+    return spans
+
+
 def tokenize(lines: list[dict]) -> list[dict]:
-    """OCR 줄 → 조각 목록. kind: "num"(값), "pct"(가운데 100% 같은 표시), "word"(글자)."""
+    """OCR 줄 → 조각 목록. kind: "num"(값), "pct"(가운데 100% 표시), "word"(글자).
+    한 줄에 숫자·글자가 섞여 읽혀도("16.7 100% 부적정") 나눈다. 이어진 글자는 한 조각("매우 적절")이고,
+    띄어쓰기 단위 낱말은 "parts" 에 둔다 (원그래프 이름 짝짓기에 쓴다)."""
     out = []
     for l in lines:
-        text = (l.get("text") or "").strip()
-        if not text:
+        raw = l.get("text") or ""
+        if not raw.strip():
             continue
-        if _PERCENT_RE.match(text):
-            out.append(_piece(l, text, 0, len(l["text"]), "pct"))
-        elif _NUM_ONLY_RE.match(text):
-            for m in re.finditer(_NUM, l["text"]):
-                out.append(_piece(l, m.group(), m.start(), m.end(), "num"))
-        elif (m := _TRAILING_NUM_RE.match(l["text"])) and _LETTER_RE.search(m.group(1)):
-            name = m.group(1).strip().lstrip("-·•").strip()
-            out.append(_piece(l, name, 0, len(m.group(1)), "word"))
-            out.append(_piece(l, m.group(2), m.start(2), len(l["text"]), "num"))
-        else:
-            out.append(_piece(l, text, 0, len(l["text"]), "word"))
+        runs = []
+        for s, e, k in _chunk_spans(raw):
+            if k == "word" and runs and runs[-1][2] == "word":
+                runs[-1][1] = e
+                runs[-1][3].append((s, e))
+            else:
+                runs.append([s, e, k, [(s, e)]])
+        for s, e, k, chunks in runs:
+            text = raw[s:e].strip()
+            if k == "word":
+                text = text.lstrip("-·•").strip() or text
+            t = _piece(l, text, s, e, k)
+            if k == "word":
+                t["parts"] = []
+                for cs, ce in chunks:
+                    ct = raw[cs:ce].lstrip("-·•") or raw[cs:ce]
+                    part = _piece(l, ct, cs, ce, "word")
+                    part["parent"] = t
+                    t["parts"].append(part)
+            out.append(t)
     return out
-
-
-def _value(t) -> float:
-    return float(t["text"])
 
 
 def _rows(tokens):
@@ -131,6 +159,10 @@ def _bar_groups(tokens, img, bg, lh):
         sizes = {len(p) for p in per}
         if len(sizes) != 1 or min(sizes) < 2:
             continue
+        # 막대가 하나도 길게 서 있지 않으면(값이 모두 이름 바로 위) 막대그래프가 아니다.
+        # 원그래프 이름·값이 위아래로 붙어 있는 것("16.7 / 47.6" 아래 "부적절")을 막대로 잘못 보지 않게 한다
+        if not any(t["box"][1] - n["box"][3] > 1.5 * (t["box"][3] - t["box"][1]) for t, col in zip(row, per) for n in col):
+            continue
         for t, col in zip(row, per):
             claimed.update(id(n) for n in col)
             groups.append({"category": t, "values": sorted(col, key=_cx)})
@@ -171,6 +203,21 @@ def _legend(tokens, n_series, used):
     return None, []
 
 
+def _run_name(n, by_line):
+    """같은 줄에서 숫자 바로 앞(없으면 바로 뒤)에 붙은 글자 조각. "적절 2.4", "2.4 적절"."""
+    seq = by_line[id(n["line"])]
+    i = seq.index(n)
+    before = seq[i - 1] if i > 0 else None
+    if before is not None and before["kind"] == "word" and _LETTER_RE.search(before["text"]):
+        return before
+    after = seq[i + 1] if i + 1 < len(seq) else None
+    # 뒤 글자가 다음 숫자의 앞 이름이면 그 숫자 것이다 ("2.4 적절 11.9")
+    if (after is not None and after["kind"] == "word" and _LETTER_RE.search(after["text"])
+            and not (i + 2 < len(seq) and seq[i + 2]["kind"] == "num")):
+        return after
+    return None
+
+
 def _pies(tokens, claimed, lh):
     """막대에 안 들어간 숫자를 가까운 것끼리 묶고, 합이 100 근처인 묶음을 원그래프로 본다."""
     free = [t for t in tokens if t["kind"] == "num" and id(t) not in claimed]
@@ -179,27 +226,37 @@ def _pies(tokens, claimed, lh):
         near = [c for c in clusters if any(abs(_cx(t) - _cx(o)) <= 6 * lh and abs(_cy(t) - _cy(o)) <= 6 * lh for o in c)]
         merged = [t] + [o for c in near for o in c]
         clusters = [c for c in clusters if c not in near] + [merged]
+    by_line: dict[int, list[dict]] = {}
+    for t in tokens:
+        by_line.setdefault(id(t["line"]), []).append(t)
+    # 이름 후보는 띄어쓰기 단위 낱말. 한 줄로 붙어 읽힌 "보동 매우" 도 낱말마다 제 자리에서 짝을 찾는다.
     # 글자가 없는 조각("-", "|" 처럼 선·기호를 읽은 것)은 이름이 될 수 없다
-    words = [t for t in tokens if t["kind"] == "word" and _LETTER_RE.search(t["text"])]
+    words = [p for t in tokens if t["kind"] == "word" for p in t["parts"] if _LETTER_RE.search(p["text"])]
     pies = []
     for c in clusters:
         if len(c) < 2 or abs(sum(_value(t) for t in c) - 100) > 1.5:
             continue
-        items = []
+        items, taken = [], set()
         for n in sorted(c, key=lambda t: (_cy(t), _cx(t))):
-            same_line = [w for w in words if w["line"] is n["line"]]
-            if same_line:
-                items.append((same_line, n))
+            run = _run_name(n, by_line)
+            if run is not None:
+                ws = [p for p in run["parts"] if _LETTER_RE.search(p["text"])]
+                items.append((ws, n))
+                taken |= {id(w) for w in ws}
                 continue
             # 숫자 바로 위로 쌓인 글자(두 줄 이름 "매우 / 부적절" 포함). 없으면 같은 높이 왼쪽 글자
             above, y = [], n["box"][1]
             for w in sorted(words, key=lambda w: -w["box"][3]):
+                if id(w) in taken:
+                    continue
                 overlap = min(w["box"][2], n["box"][2]) - max(w["box"][0], n["box"][0])
                 if overlap > 0 and _cy(w) < _cy(n) and y - w["box"][3] <= 0.6 * lh:
                     above.insert(0, w)
                     y = w["box"][1]
             if not above:
-                above = [w for w in words if abs(_cy(w) - _cy(n)) <= 0.5 * lh and 0 <= n["box"][0] - w["box"][2] <= 2 * lh][-1:]
+                above = [w for w in words if id(w) not in taken and abs(_cy(w) - _cy(n)) <= 0.5 * lh
+                         and 0 <= n["box"][0] - w["box"][2] <= 2 * lh][-1:]
+            taken |= {id(w) for w in above}
             items.append((above, n))
         used_words = {id(w) for ws, _ in items for w in ws}
         region = _union([t["box"] for t in c] + [w["box"] for ws, _ in items for w in ws])
@@ -217,6 +274,64 @@ def _pies(tokens, claimed, lh):
             y = min(t["box"][1] for t in row)
         pies.append({"items": items, "title": title, "centre": centre, "numbers": c})
     return pies
+
+
+# 설문 원그래프에 흔한 응답 이름. OCR 이 한두 글자 틀리게 읽은 이름("보동", "적집", "부적정")을 바로잡을 때만 쓴다.
+# 그래프 이름 절반 이상이 이 목록에 가까울 때(설문 응답 척도일 때)만 고친다. 읽은 글자는 raw_text 에 남는다 ([규칙 2]).
+SURVEY_LABELS = [
+    "매우 적절", "적절", "보통", "부적절", "매우 부적절",
+    "매우 그렇다", "그렇다", "그렇지 않다", "전혀 그렇지 않다", "보통이다",
+    "매우 만족", "만족", "불만족", "매우 불만족",
+    "매우 높다", "높다", "낮다", "매우 낮다",
+    "찬성", "반대", "의견 없음", "모름", "무응답", "잘 모르겠다", "기타",
+]
+
+
+def _edit(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i]
+        for j, y in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x != y)))
+        prev = cur
+    return prev[-1]
+
+
+def _label_distance(name: str, entry: str) -> int | None:
+    """이름과 목록 이름의 거리. 한글 이름 속 한글 없는 낱말("DE 부격절" 의 DE — 색 바탕 흰 글자를 잘못 읽은 것)은
+    목록 이름의 낱말 하나와 맞는 자리로 본다. 낱말 수가 다르면 띄어쓰기를 빼고 비교한다."""
+    toks = name.split()
+    wild = [not _HANGUL_RE.search(t) for t in toks]
+    if any(wild) and _HANGUL_RE.search(name):
+        etoks = entry.split()
+        if len(etoks) != len(toks) or all(wild):
+            return None
+        return sum(0 if w else _edit(t, e) for t, e, w in zip(toks, etoks, wild))
+    return _edit(name.replace(" ", ""), entry.replace(" ", ""))
+
+
+def _closest_label(name: str) -> str | None:
+    best, best_d, tie = None, None, False
+    for entry in SURVEY_LABELS:
+        d = _label_distance(name, entry)
+        if d is None:
+            continue
+        if best_d is None or d < best_d:
+            best, best_d, tie = entry, d, False
+        elif d == best_d:
+            tie = True
+    if best is None or tie:
+        return None
+    limit = 1 if len(best.replace(" ", "")) <= 3 else 2
+    return best if best_d <= limit else None
+
+
+def fix_survey_labels(names: list[str]) -> list[str | None]:
+    """이름마다 바로잡은 이름(같으면 그대로, 못 고치면 None). 절반 넘게 목록에 가까울 때만 고친다."""
+    fixed = [_closest_label(n) if n else None for n in names]
+    if sum(f is not None for f in fixed) * 2 <= len(names):
+        return [None] * len(names)
+    return fixed
 
 
 def _cell(row, col, text, conf, threshold):
@@ -267,14 +382,23 @@ def parse_infographic(lines: list[dict], img: np.ndarray | None, threshold: floa
         parts.append({"kind": "bar", "bbox": box, "table": {"n_rows": 2, "n_cols": len(names) + 1, "cells": cells}})
     for p in pies:
         ts = p["numbers"] + p["title"] + p["centre"] + [w for ws, _ in p["items"] for w in ws]
-        used |= {id(t) for t in ts}
+        used |= {id(t) for t in ts} | {id(t["parent"]) for t in ts if "parent" in t}
         box = _union([t["box"] for t in ts])
         box = [box[0] - lh, box[1] - 0.5 * lh, box[2] + lh, box[3] + 0.5 * lh]
         cells = [_cell(0, 0, "항목", None, threshold), _cell(0, 1, "비율", None, threshold)]
-        for r, (ws, n) in enumerate(p["items"], start=1):
-            name = " ".join(w["text"] for w in ws)
-            cells.append(_cell(r, 0, name, _min_conf(ws), threshold))
-            cells.append(_cell(r, 1, n["text"], n.get("confidence"), threshold))
+        names = [" ".join(w["text"] for w in ws) for ws, _ in p["items"]]
+        for r, ((ws, n), name, fixed) in enumerate(zip(p["items"], names, fix_survey_labels(names)), start=1):
+            cell = _cell(r, 0, name, _min_conf(ws), threshold)
+            if fixed:
+                cell.update(text=fixed, status="done")
+                cell.pop("uncertain_text", None)
+                if fixed != name:
+                    cell["corrected"] = True
+            cells.append(cell)
+            value = _cell(r, 1, n["text"], n.get("confidence"), threshold)
+            if value["text"]:
+                value["text"] = n["text"].replace(",", ".")  # 합이 100 이 되는 것을 확인한 소수점 쉼표
+            cells.append(value)
         table = {"n_rows": len(p["items"]) + 1, "n_cols": 2, "cells": cells}
         if p["title"]:
             text = " ".join(t["text"] for t in sorted(p["title"], key=lambda t: (_cy(t), _cx(t))))

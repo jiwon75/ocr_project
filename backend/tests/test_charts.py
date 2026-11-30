@@ -94,3 +94,58 @@ def test_layout_splits_chart_block_into_chart_and_text_blocks():
     bar = next(b for b in out if b.get("chart_kind") == "bar")
     assert bar["type"] == "image" and bar["label"] == "chart" and bar["chart_table"]["n_cols"] == 6
     assert bar["bbox"][0] >= 20 and bar["bbox"][1] >= 10  # 페이지 좌표
+
+
+def test_tokenize_mixed_line_comma_decimal_and_glued_names():
+    toks = tokenize([_line("16.7 100% 부적정", [0, 0, 120, 10]), _line("11,9", [0, 20, 30, 30]),
+                     _line("적접 2.4 -매우 적절2.4", [0, 40, 150, 50]), _line("KBS1 2024년", [0, 60, 80, 70])])
+    assert [(t["kind"], t["text"]) for t in toks] == [
+        ("num", "16.7"), ("pct", "100%"), ("word", "부적정"), ("num", "11,9"),
+        ("word", "적접"), ("num", "2.4"), ("word", "매우 적절"), ("num", "2.4"), ("word", "KBS1 2024년")]
+    assert [p["text"] for p in toks[6]["parts"]] == ["매우", "적절"]
+
+
+def _two_pies():
+    """원그래프 2개 (설문 응답). 두 번째는 OCR 이 흔히 틀리는 모양: 쉼표 소수점, 붙은 이름, 한 줄로 읽힌 낱말·숫자, 두 줄 이름"""
+    first = [_line("경찰 수사를 지켜보겠다는", [32, 20, 170, 40]), _line("KBS의 도청 의혹 대처는?", [32, 36, 172, 55]),
+             _line("적접 2.4 -매우 적절2.4", [28, 58, 177, 81], 0.86), _line("보통", [53, 83, 79, 102]),
+             _line("11.9", [48, 96, 81, 119]), _line("100%", [81, 128, 114, 147]),
+             _line("DE", [120, 104, 150, 120], 0.6), _line("부격절", [118, 119, 158, 136], 0.7),
+             _line("45.2", [120, 136, 157, 157]), _line("부적절", [48, 146, 81, 163]), _line("38.1", [48, 163, 81, 184])]
+    dy = 230
+    second = [_line(t, [b[0], b[1] + dy, b[2], b[3] + dy], c) for t, b, c in [
+        ("MBC의소셜테이너출연금지", [14, 14, 171, 33], 0.98), ("조치'는 어떻게 생각하나?", [13, 30, 150, 48], 0.88),
+        ("의견없음2.4", [91, 56, 158, 71], 0.95), ("적집", [43, 75, 69, 92], 0.61), ("11,9", [41, 89, 72, 106], 0.97),
+        ("보동 매우", [25, 109, 127, 127], 0.85), ("16.7 100% 부적정", [24, 118, 136, 140], 0.9),
+        ("47.6", [104, 134, 137, 151], 0.99), ("부적정", [42, 151, 74, 168], 0.9), ("21.4", [42, 165, 72, 183], 0.99)]]
+    return first + second
+
+
+def _named_rows(table):
+    rows = {}
+    for c in sorted(table["cells"], key=lambda c: (c["row"], c["col"])):
+        rows.setdefault(c["row"], []).append(c["text"])
+    return [rows[r] for r in sorted(rows)][1:]
+
+
+def test_two_pies_with_ocr_mistakes():
+    parts = parse_infographic(_two_pies(), None, 0.85)
+    pies = [p["table"] for p in parts if p["kind"] == "pie"]
+    assert [p["kind"] for p in parts].count("bar") == 0 and len(pies) == 2
+    assert sorted(_named_rows(pies[0])) == sorted([["매우 적절", "2.4"], ["적절", "2.4"], ["보통", "11.9"],
+                                                   ["부적절", "38.1"], ["매우 부적절", "45.2"]])
+    assert sorted(_named_rows(pies[1])) == sorted([["매우 부적절", "47.6"], ["부적절", "21.4"], ["보통", "16.7"],
+                                                   ["적절", "11.9"], ["의견 없음", "2.4"]])
+    assert pies[1]["head_text"][0]["text"] == "MBC의소셜테이너출연금지 조치'는 어떻게 생각하나?"
+    # 바로잡은 이름도 읽은 글자는 남긴다
+    fixed = next(c for c in pies[1]["cells"] if c["text"] == "적절")
+    assert fixed["raw_text"] == "적집" and fixed["corrected"]
+    assert next(c for c in pies[1]["cells"] if c["text"] == "11.9")["raw_text"] == "11,9"
+
+
+def test_survey_labels_are_fixed_only_for_survey_scales():
+    from app.pipeline.charts import fix_survey_labels
+
+    assert fix_survey_labels(["보동", "DE 부격절", "적절"]) == ["보통", "매우 부적절", "적절"]
+    # 응답 척도가 아닌 이름(지역 등)은 건드리지 않는다
+    assert fix_survey_labels(["서울", "부산", "보도"]) == [None, None, None]
