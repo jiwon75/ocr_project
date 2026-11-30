@@ -550,6 +550,7 @@ def test_entity_boxes_in_cell_become_sub_tables():
     cells = [{"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "box": [152, 0, 600, 190], "_lines": ie},
              {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "box": [152, 190, 600, 360], "_lines": barker}]
     nest_boxes(cells, img)
-    assert cells[0]["sub_tables"][0]["rows"] == [["주문"], ["주문번호"], ["주문금액\n주문최소금액"]]
+    # IE: "주문" 은 상자 위 글자라 안쪽 표에 넣지 않는다 (상자 안 2칸만)
+    assert cells[0]["sub_tables"][0]["rows"] == [["주문번호"], ["주문금액\n주문최소금액"]]
     assert cells[1]["sub_tables"][0]["rows"] == [["주문\n□ # 주문번호\n□ ○ 주문금액\n□ ○ 주문최소금액"]]
     assert cells[1]["sub_tables"][0]["text"].startswith("주문\n")  # 칸 설명 글은 상자에 넣지 않는다

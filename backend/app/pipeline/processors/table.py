@@ -363,7 +363,7 @@ def nest_boxes(cells: list[dict], crop: np.ndarray) -> None:
     칸 안의 테두리 상자를 칸 안의 작은 표(cell["sub_tables"])로 만든다. 칸 글자는 그대로 둔다.
     실제 사례: SQLD 요약노트 10쪽 "IE 표기법 / 바커 표기법" 표 — 칸 안의 개체 상자("주문" / 주문번호 / 주문금액·주문최소금액)가
     글 줄로만 나와 상자 모양(머리칸·칸막이)이 사라졌다.
-      - 상자 바로 위에 붙은 한 줄(개체 이름 "주문")은 머리 행으로 넣는다
+      - 상자 밖 글자(상자 위의 개체 이름 "주문" 등)는 상자에 넣지 않는다. 상자 테두리 안의 글자만 안쪽 표가 된다
       - 상자 안은 칸막이 선이나 배경색이 바뀌는 곳으로 행을 나눈다 (칸막이가 없으면 한 행)
       - 칸의 글자 전부를 품은 상자는 칸 테두리 자체일 수 있어 건드리지 않는다. 이미 안쪽 표를 찾은 칸도 건드리지 않는다
     """
@@ -385,13 +385,7 @@ def nest_boxes(cells: list[dict], crop: np.ndarray) -> None:
             part = [l["text"] for l in inside if a <= (l["box"][1] + l["box"][3]) / 2 < b]
             if part:
                 rows.append(["\n".join(part)])
-        above = [l for l in cell["_lines"] if l not in inside and l["box"][3] <= box[1] + 2
-                 and box[1] - l["box"][3] <= line_h and box[0] - line_h <= l["box"][0] <= box[0] + 2 * line_h
-                 and l["box"][2] <= box[2]]  # 상자보다 넓은 줄은 칸의 설명 글이다
-        head = max(above, key=lambda l: l["box"][3]) if above else None
-        if head is not None:
-            rows.insert(0, [head["text"]])
-        texts = ([head["text"]] if head is not None else []) + [l["text"] for l in inside]
+        texts = [l["text"] for l in inside]
         cell["sub_tables"] = [{"n_rows": len(rows), "n_cols": 1, "rows": rows, "text": "\n".join(texts)}]
 
 
