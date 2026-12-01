@@ -12,6 +12,7 @@
 PDF 텍스트 레이어: 워드 등에서 "PDF 로 저장"한 디지털 원본에는 글자가 글자 그대로 들어 있다.
 이런 페이지는 OCR 보다 직접 꺼내는 편이 빠르고 100% 정확하다. 스캔본(종이를 찍은 사진)에는 글자 정보가 없어서 OCR 해야 한다.
 """
+import unicodedata
 from pathlib import Path
 
 import pymupdf
@@ -148,7 +149,9 @@ def _words_with_gap_spaces(page) -> list[tuple]:
             for span in line["spans"]:
                 for ch in span["chars"]:
                     c, box = ch["c"], ch["bbox"]
-                    if c.isspace() or is_hidden(box):
+                    # 제어 문자(\x01 등)는 공백처럼 단어를 나누고 버린다. 한글(HWP)에서 만든 PDF 는 띄어쓰기 자리에
+                    # \x01 을 넣기도 해서, 그대로 두면 화면에 "AI⊠ Index⊠ 2025의⊠" 처럼 네모 상자로 보였다
+                    if c.isspace() or unicodedata.category(c) == "Cc" or is_hidden(box):
                         if current:
                             pieces.append(current)
                         current, prev = [], None
