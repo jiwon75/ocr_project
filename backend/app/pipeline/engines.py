@@ -32,6 +32,8 @@ import numpy as np
 LANGUAGES = ("auto", "ko", "en")
 
 _HANGUL_RE = re.compile(r"[가-힣]")
+# 한국어 모델만 한글을 읽은 줄에서 영어 결과를 고르려면 영어 점수가 이만큼 더 높아야 한다 (pick_language 참고)
+HANGUL_ONLY_KO_MARGIN = 0.05
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -42,11 +44,18 @@ def pick_language(cands: dict[str, dict], ko_threshold: float) -> str:
     - 한국어 모델이 한글을 포함해 기준 점수 이상으로 읽었으면 한국어 결과를 쓴다.
       영어 모델은 한글을 아예 모르므로 "324원" 을 "324" 로 읽고도 점수를 더 높게(0.9999) 매긴다.
       점수만 비교하면 이렇게 한글이 조용히 사라진다.
+    - 기준 점수 미만이어도 한국어 모델만 한글을 읽었으면, 영어 모델이 HANGUL_ONLY_KO_MARGIN 넘게 더 자신 있을 때만 영어를 쓴다.
+      (실제 사례: 팩스 발주서 표 칸 "앵커볼트 SUS304" — 한국어 0.769, 영어 "GASE SUS304" 0.773 으로 0.005 차이에 한글이 사라졌다.
+       영어 모델은 한글을 표현할 수 없으니, 점수가 비슷하면 한글을 읽은 쪽이 맞을 가능성이 높다)
     - 그 밖에는 더 자신 있는 쪽을 고른다. (한국어 줄을 영어 모델로 읽으면 엉터리 글자와 낮은 점수가 나와 걸러진다)
     """
     ko = cands.get("ko")
-    if ko and ko["confidence"] >= ko_threshold and _HANGUL_RE.search(ko["text"] or ""):
+    ko_hangul = bool(ko and _HANGUL_RE.search(ko["text"] or ""))
+    if ko_hangul and ko["confidence"] >= ko_threshold:
         return "ko"
+    en = cands.get("en")
+    if ko_hangul and en and not _HANGUL_RE.search(en["text"] or ""):
+        return "en" if en["confidence"] >= ko["confidence"] + HANGUL_ONLY_KO_MARGIN else "ko"
     return max(cands, key=lambda lang: cands[lang]["confidence"])
 
 

@@ -1,0 +1,297 @@
+/* =========================================================
+   App 전체 화면 스타일
+   - 색은 맨 위 변수(--color-*)만 바꾸면 전체가 같이 바뀜
+   - .app 안쪽에만 적용돼서 다른 CSS와 잘 안 부딪힘
+   ========================================================= */
+
+.app {
+  --color-primary: #6366f1;      /* 인디고 */
+  --color-primary-2: #ec4899;    /* 핑크 */
+  --color-accent: #06b6d4;       /* 하늘색 */
+  --color-text: #1e1b4b;
+  --color-muted: #6b7280;
+  --color-card: rgba(255, 255, 255, 0.85);
+  --color-border: rgba(99, 102, 241, 0.15);
+  --radius: 18px;
+  --shadow: 0 10px 30px rgba(79, 70, 229, 0.12);
+
+  min-height: 100vh;
+  color: var(--color-text);
+  font-family: 'Pretendard', 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif;
+  background:
+    radial-gradient(circle at 10% 0%, #e0e7ff 0%, transparent 45%),
+    radial-gradient(circle at 90% 10%, #fce7f3 0%, transparent 40%),
+    radial-gradient(circle at 50% 100%, #cffafe 0%, transparent 50%),
+    #f8fafc;
+}
+
+.app .container {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 40px 20px 24px;
+}
+
+/* ---------- 머리줄 ---------- */
+.app .app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 28px;
+}
+
+.app .brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.app .brand-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  font-size: 26px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-2));
+  box-shadow: 0 8px 20px rgba(236, 72, 153, 0.3);
+}
+
+.app h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 800;
+  background: linear-gradient(90deg, var(--color-primary), var(--color-primary-2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.app .subtitle {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--color-muted);
+}
+
+/* ---------- TOP 메뉴 ---------- */
+.app .top-menu {
+  display: flex;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--color-border);
+}
+
+.app .top-menu a {
+  padding: 8px 18px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-muted);
+  text-decoration: none;
+  transition: background 0.15s, color 0.15s;
+}
+
+.app .top-menu a:hover {
+  color: var(--color-primary);
+  background: rgba(99, 102, 241, 0.08);
+}
+
+/* NavLink 가 지금 화면 메뉴에 붙여 주는 active 클래스 */
+.app .top-menu a.active {
+  color: #fff;
+  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-2));
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+}
+
+/* 오른쪽 모델 정보 영역 */
+.app .header-right {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--color-muted);
+}
+
+/* ---------- 게시판 표 ---------- */
+.app .card table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.app .card th {
+  padding: 12px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--color-primary);
+  background: rgba(238, 242, 255, 0.8);
+  border-bottom: 2px solid rgba(99, 102, 241, 0.2);
+}
+.app .card td {
+  padding: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.app .card tbody tr:hover {
+  background: rgba(236, 72, 153, 0.05);
+}
+.app .card input[type='text'],
+.app .card input[type='date'],
+.app .card input[type='search'] {
+  padding: 9px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: #fff;
+  font-size: 14px;
+}
+
+@media (max-width: 700px) {
+  .app .header-right { margin-left: 0; width: 100%; }
+}
+
+/* ---------- 서버 상태 배지 ---------- */
+.app .health {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.app .health-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.app .health.ok {
+  color: #059669;
+  background: #d1fae5;
+  border-color: #a7f3d0;
+}
+
+.app .health.wait {
+  color: #d97706;
+  background: #fef3c7;
+  border-color: #fde68a;
+}
+.app .health.wait .health-dot {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.app .health.down {
+  color: #dc2626;
+  background: #fee2e2;
+  border-color: #fecaca;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.7); }
+}
+
+/* ---------- 본문 카드 ---------- */
+.app .card {
+  background: var(--color-card);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 28px;
+}
+
+/* DocumentPage 안의 기본 요소들도 색감 맞추기 */
+.app .card h2,
+.app .card h3 {
+  color: var(--color-text);
+}
+
+.app .card button {
+  padding: 10px 20px;
+  border: none;
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-2));
+  box-shadow: 0 6px 16px rgba(99, 102, 241, 0.25);
+  transition: transform 0.15s, box-shadow 0.15s, opacity 0.15s;
+}
+.app .card button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 22px rgba(99, 102, 241, 0.35);
+}
+.app .card button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.app .card input[type='file'] {
+  padding: 14px;
+  width: 100%;
+  box-sizing: border-box;
+  border: 2px dashed rgba(99, 102, 241, 0.35);
+  border-radius: 14px;
+  background: rgba(238, 242, 255, 0.6);
+  cursor: pointer;
+}
+
+.app .card textarea,
+.app .card pre {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: #fff;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.app .card textarea:focus,
+.app .card input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+}
+
+/* ---------- 에러 ---------- */
+.app .error-card {
+  border-color: #fecaca;
+  background: #fff5f5;
+}
+.app .error {
+  margin: 0;
+  color: #b91c1c;
+  line-height: 1.7;
+}
+.app code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(99, 102, 241, 0.1);
+  color: var(--color-primary);
+  font-size: 0.9em;
+}
+
+/* ---------- 바닥줄 ---------- */
+.app .app-footer {
+  margin-top: 24px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--color-muted);
+}
+
+/* ---------- 모바일 ---------- */
+@media (max-width: 600px) {
+  .app .container { padding-top: 24px; }
+  .app h1 { font-size: 22px; }
+  .app .card { padding: 18px; }
+}

@@ -782,3 +782,11 @@ def test_pie_legend_to_table_name_value_labels():
         0: ["항목", "비율"], 1: ["지하철", "38.5"], 2: ["버스", "27.1"], 3: ["자가용", "22.4"], 4: ["자전거", "6.8"], 5: ["도보", "5.2"]}
     lines[4] = L("도보5.%", 310)  # OCR 이 숫자 하나를 빠뜨림 → 합 94.8
     assert pie_legend_to_table(lines, 0.8) is None
+
+
+def test_auto_language_keeps_hangul_when_scores_are_close():
+    """기준 미달이어도 한국어 모델만 한글을 읽었고 영어 점수가 거의 같으면 한글을 쓴다 (팩스 발주서 '앵커볼트 SUS304' 사례)."""
+    cands = {"ko": {"text": "앵커볼트 SUS304", "confidence": 0.769}, "en": {"text": "GASE SUS304", "confidence": 0.773}}
+    assert pick_language(cands, 0.8) == "ko"
+    # 영어가 확실히 더 자신 있으면 영어
+    assert pick_language({"ko": {"text": "가", "confidence": 0.70}, "en": {"text": "A", "confidence": 0.76}}, 0.8) == "en"

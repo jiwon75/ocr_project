@@ -71,3 +71,21 @@ def test_symbol_piece_does_not_fail_the_block():
     assert aggregate_confidence(lines + [{"text": "12", "confidence": 0.4}], "min") == 0.4
     # 조각뿐이면 그 점수를 쓴다
     assert aggregate_confidence([{"text": "°", "confidence": 0.27}], "min") == 0.27
+
+
+def test_flipped_read_with_no_letters_is_not_used():
+    """뒤집어 읽은 결과가 기호 하나("(")뿐이면 점수가 더 높아도 원래 읽은 글자를 쓴다 (팩스 발주서 '유각볼트(아연도금)' 사례)."""
+
+    class Engines:
+        def detect_text(self, crop):
+            return [[0, 0, 300, 40]]
+
+        def recognize(self, images, language):
+            return [{"text": "유각볼트(아연도금)", "confidence": 0.67} if im[0, 0, 0] == 255
+                    else {"text": "(", "confidence": 0.81} for im in images]
+
+    crop = np.zeros((40, 300, 3), dtype=np.uint8)
+    crop[0, 0, 0] = 255  # 바로 선 줄: 왼쪽 위가 흰색
+    lines = ocr_lines(_ctx(Engines()), crop)
+    assert join_lines(lines) == "유각볼트(아연도금)"
+    assert not lines[0].get("flipped")

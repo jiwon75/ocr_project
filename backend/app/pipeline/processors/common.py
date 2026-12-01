@@ -403,10 +403,16 @@ def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
     jobs = [(i, k) for i in retry for k in (2, 1, 3)
             if k == 2 or images[i].shape[0] >= 0.6 * images[i].shape[1]]
     again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], k)) for i, k in jobs], ctx.language)
+    first = recs
     recs = list(recs)
     for (i, k), r in zip(jobs, again):
-        if k != 2 and len(_MEANINGFUL_RE.findall(r.get("text") or "")) < 2:
-            continue  # 세워 읽은 결과가 한 글자면 믿지 않는다 (큰 글자 "더" 를 세워 읽어 "E"(0.89)가 나왔다)
+        n_new = len(_MEANINGFUL_RE.findall(r.get("text") or ""))
+        n_old = len(_MEANINGFUL_RE.findall(first[i].get("text") or ""))
+        # 세워 읽은 결과가 한 글자면 믿지 않는다 (큰 글자 "더" 를 세워 읽어 "E"(0.89)가 나왔다)
+        # 뒤집어 읽은 결과도 글자가 한 개 이하이면서 원래보다 적으면 믿지 않는다
+        # (실제 사례: 팩스 발주서 표 칸 "유각볼트(아연도금)"(0.67)를 뒤집어 읽어 "("(0.81) 하나만 남았다)
+        if n_new < 2 and (k != 2 or n_new < n_old):
+            continue
         if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
             recs[i] = {**r, "flipped": True} if k == 2 else {**r, "rotated": k * 90}
     return recs
