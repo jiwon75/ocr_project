@@ -554,3 +554,34 @@ def test_entity_boxes_in_cell_become_sub_tables():
     assert cells[0]["sub_tables"][0]["rows"] == [["주문번호"], ["주문금액\n주문최소금액"]]
     assert cells[1]["sub_tables"][0]["rows"] == [["주문\n□ # 주문번호\n□ ○ 주문금액\n□ ○ 주문최소금액"]]
     assert cells[1]["sub_tables"][0]["text"].startswith("주문\n")  # 칸 설명 글은 상자에 넣지 않는다
+
+
+# ---------------- 그림 속 글자 읽기 순서 (칸 단위) ----------------
+
+
+def test_image_text_column_order():
+    """
+    실제 사례(보도자료 인포그래픽): 세로 칸이 여러 개인 그림을 줄 단위로 위→아래만 읽으면 같은 높이의 칸 글자가 섞였다.
+    가장 넓은 빈 틈부터 하나씩 나눠, 제목 → 왼쪽 칸 1·2 → 오른쪽 칸 1·2 순서로 읽는다.
+    """
+    from app.pipeline.processors.common import column_order, join_lines
+
+    def line(text, x1, y1, x2, y2):
+        return {"text": text, "box": [x1, y1, x2, y2], "confidence": 0.99}
+
+    lines = [
+        line("오른쪽 1", 400, 100, 600, 120), line("왼쪽 1", 0, 100, 200, 120),
+        line("오른쪽 2", 400, 150, 600, 170), line("왼쪽 2", 0, 150, 200, 170),
+        line("그림 제목", 100, 20, 300, 40), line("전체", 320, 20, 500, 40),  # 위쪽 제목 줄은 두 칸에 걸침
+    ]
+    assert join_lines(column_order(lines)).split("\n") == ["그림 제목 전체", "왼쪽 1", "왼쪽 2", "오른쪽 1", "오른쪽 2"]
+
+
+def test_image_text_single_column_unchanged():
+    """칸이 하나뿐이면 지금처럼 위→아래, 같은 줄의 조각은 공백으로 이어 붙인다."""
+    from app.pipeline.processors.common import column_order, join_lines, sort_lines
+
+    lines = [{"text": t, "box": b, "confidence": 0.99} for t, b in [
+        ("둘째 줄", [0, 40, 100, 60]), ("첫 줄", [0, 0, 60, 20]), ("이어짐", [70, 0, 140, 20])]]
+    assert join_lines(column_order(lines)) == join_lines(sort_lines(lines)) == "첫 줄 이어짐\n둘째 줄"
+    assert column_order([]) == []

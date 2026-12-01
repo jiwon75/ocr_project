@@ -13,6 +13,7 @@ from app.pipeline.processors.common import (
     ProcessContext,
     aggregate_confidence,
     base_result,
+    column_order,
     crop_block,
     join_lines,
     now,
@@ -194,7 +195,8 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         status="done",
         chart_table=chart,
         image_path=str(image_path.name) if image_path.exists() else None,
-        ocr_text=join_lines(lines),
+        # 그림 속 글자는 칸(단) 단위 순서로 (인포그래픽의 세로 칸이 줄마다 섞이지 않게). 저장하는 lines 는 원래 순서 그대로
+        ocr_text=join_lines(column_order(lines)),
         ocr_confidence=aggregate_confidence(lines, ctx.settings.OCR_CONFIDENCE_AGG),
         lines=lines,
         ocr_dropped_lines=dropped,

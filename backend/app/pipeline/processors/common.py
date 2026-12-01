@@ -368,6 +368,62 @@ def sort_lines(lines: list[dict]) -> list[dict]:
     return out
 
 
+def _widest_gap(spans: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """구간들(줄 상자의 가로 또는 세로 범위) 사이에서 아무 줄도 걸치지 않은 가장 넓은 빈 틈."""
+    spans = sorted(spans)
+    best, end = None, spans[0][1]
+    for a, b in spans[1:]:
+        if a - end > 0 and (best is None or a - end > best[1] - best[0]):
+            best = (end, a)
+        end = max(end, b)
+    return best
+
+
+def column_order(lines: list[dict]) -> list[dict]:
+    """
+    그림 속 줄을 "칸(단) 단위" 읽기 순서로 정렬한다 (XY-cut). 그림 블록의 "그림 속 글자" 에만 쓴다.
+    가장 넓은 빈 틈 하나로 위/아래 또는 왼쪽/오른쪽으로 나누고, 나눈 쪽마다 다시 같은 방법으로 나눈다.
+    더 나눌 틈이 없으면 sort_lines (위→아래, 왼→오른쪽).
+
+    실제 사례(정부 보도자료 인포그래픽 "2020 적극행정 주요사례"): 세로 3칸(K-방역 / 국민 안전·편의 / 민생경제)에
+    카드가 4개씩 있는데, 줄 단위로 위→아래만 보면 세 칸의 같은 높이 줄이 한 줄로 섞였다.
+    틈을 한꺼번에 다 자르면 카드 사이 가로 틈까지 잘려 1·1·1 → 2·2·2 순서가 돼서, 가장 넓은 틈 하나씩만 자른다
+    (칸 사이 틈 55~60px > 카드 사이 틈) → K-방역 1→4, 국민 안전·편의 1→4, 민생경제 1→4.
+
+    표처럼 줄이 칸마다 같은 높이로 늘어선 그림은 칸별로 읽힐 수 있다. 그림 속 글자는 최종 결과(.txt·청크)에
+    들어가지 않고 화면 확인·AI OCR 비교에만 쓰이며, 그래프 → 표 변환은 순서가 아니라 줄 위치로 계산하므로 영향이 작다.
+    돌려주는 줄에는 행 번호("row")를 다시 매긴다 (같은 행 조각만 join_lines 에서 공백으로 이어지게).
+    """
+    if not lines:
+        return []
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines)
+    lh = heights[len(heights) // 2]
+
+    def cut(group: list[dict]) -> list[list[dict]]:
+        ordered = sort_lines(group)
+        if len({l["row"] for l in ordered}) <= 1:
+            return [ordered]  # 한 줄뿐이면 좌우로 나누지 않는다 (띄어 쓴 낱말이 다른 줄로 갈라지지 않게)
+        yg = _widest_gap([(l["box"][1], l["box"][3]) for l in group])
+        xg = _widest_gap([(l["box"][0], l["box"][2]) for l in group])
+        yw = yg[1] - yg[0] if yg and yg[1] - yg[0] >= 0.5 * lh else 0  # 위아래 문단 사이 (줄 두께의 절반 이상)
+        xw = xg[1] - xg[0] if xg and xg[1] - xg[0] >= 1.5 * lh else 0  # 좌우 칸 사이 (낱말 사이 띄어쓰기보다 넓게. 실제 칸 사이 ≈ 2.4배)
+        if not yw and not xw:
+            return [ordered]
+        if yw >= xw:
+            mid, axis = (yg[0] + yg[1]) / 2, 1
+        else:
+            mid, axis = (xg[0] + xg[1]) / 2, 0
+        first = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 < mid]
+        rest = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 >= mid]
+        return cut(first) + cut(rest)
+
+    out: list[dict] = []
+    for leaf in cut(lines):
+        base = 1 + max((l["row"] for l in out), default=-1)
+        out += [{**l, "row": base + l.get("row", 0)} for l in leaf]
+    return out
+
+
 def join_lines(lines: list[dict]) -> str:
     """정렬된 줄 → 문자열. 같은 행은 공백, 행이 바뀌면 줄바꿈. 원래 줄바꿈 위치를 그대로 지킨다(임의로 문단을 합치지 않음)."""
     rows: dict[int, list[str]] = {}
