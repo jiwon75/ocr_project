@@ -213,6 +213,7 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     crop 이미지에서 글자 줄을 찾고 인식한다.
     돌려주는 값: [{"text", "confidence", "lang", "box"(crop 기준), "candidates"}] — 읽기 순서로 정렬됨
       사진 전체가 기울어 있으면 줄마다 "sort_box"(수평으로 돌린 좌표, 읽기 순서용)도 붙는다
+    기울거나 세로로 선 줄은 그 줄만 바로 세워 읽고, 잘 안 읽힌 줄은 180°(정사각형에 가까우면 90°·270° 도) 돌려 한 번 더 읽는다.
     """
     if hasattr(ctx.engines, "detect_text_polys"):
         polys = ctx.engines.detect_text_polys(crop)
@@ -233,11 +234,16 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue
         tilted = _tilted_line_image(crop, p, ref)
+        if tilted is None and (own := line_angle(p)) is not None and abs(own) > 45:
+            # 세로로 긴 글줄(꼭짓점 순서상 위쪽 변이 짧은 변)도 눕혀 읽는다
+            # (실제 사례: 라면 포장지 사진 — 세로로 인쇄된 제목 "더 맛있게 매워진! 진라면 매운맛" 이 세로로 긴 그림 그대로
+            #  읽혀 "2"(0.31)가 됐다. 잘못 눕힌 짧은 칸 글자("10")는 아래 read_either_way 가 90°·270° 로 다시 읽어 바로잡는다)
+            tilted = rotate_crop(crop, p)
         images.append(tilted if tilted is not None else crop[y1:y2, x1:x2])
         kept.append([x1, y1, x2, y2])
         sort_boxes.append(_level_sort_box(p, ref or 0.0, center))
         any_tilted = any_tilted or tilted is not None
-    recs = ctx.engines.recognize(images, ctx.language)
+    recs = read_either_way(ctx, images)
     # 기운 줄이 있으면(사진 전체가 기울었거나, 페이지를 편 뒤에도 줄마다 기울기가 남았으면) 감싸는 직사각형이 위아래로 커져
     # 윗줄·아랫줄이 한 행으로 묶인다 → 줄 가운데와 길이·두께로 만든 sort_box 로 읽기 순서를 정한다. 반듯한 문서는 예전 그대로
     use_level = ref is not None or any_tilted
@@ -248,6 +254,106 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
             line["sort_box"] = sb
         lines.append(clean_line(line))
     return sort_lines(drop_duplicate_lines(lines))
+
+
+def line_angle(poly) -> float | None:
+    """글줄 사각형 하나의 기울기(도, -90~90). 정사각형에 가까워(글자 한두 개) 방향을 알 수 없으면 None. 세로 줄은 ±90."""
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+    if len(pts) < 4:
+        return None
+    edges = np.roll(pts, -1, axis=0) - pts
+    lengths = np.linalg.norm(edges, axis=1)
+    k = int(np.argmax(lengths))
+    if lengths[k] < 2 * max(float(np.min(lengths)), 1.0):
+        return None
+    dx, dy = edges[k]
+    return (float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90
+
+
+def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
+    """
+    줄 이미지를 읽고, 기준 점수(OCR_CONFIDENCE_THRESHOLD)에 못 미친 줄만 180°(정사각형에 가까운 조각은 90°·270° 도) 돌려
+    한 번 더 읽어 가장 자신 있는 쪽을 쓴다. 90°·270° 로 돌려 읽은 줄에는 "rotated": 90|270 을 남긴다.
+    (실제 사례: 라면 포장지 아래쪽에 거꾸로 인쇄된 "더 2.5 길어진" 이 "C", "Cl" 조각으로 읽혔다)
+    잘 읽힌 줄은 다시 읽지 않으므로 보통 문서는 시간이 늘지 않는다. 뒤집어 읽은 줄에는 "flipped": True 를 남긴다.
+    """
+    recs = ctx.engines.recognize(images, ctx.language)
+    settings = getattr(ctx, "settings", None)
+    threshold = getattr(settings, "OCR_CONFIDENCE_THRESHOLD", 0.8)
+    retry = [i for i, r in enumerate(recs) if (r.get("confidence") or 0) < threshold and images[i].size > 0]
+    if not retry:
+        return recs
+    # 180° 는 모든 약한 줄, 90°·270° 는 정사각형에 가깝거나 세로로 긴 조각만 (가로로 긴 줄을 세우면 엉뚱한 글자만 나온다)
+    # (실제 사례: 오뚜기 로고 속 "오뚜기" 는 90° 돌아간 글자인데 정사각형 상자 하나로 잡혀 "E"(0.44)로 읽혔다)
+    jobs = [(i, k) for i in retry for k in (2, 1, 3)
+            if k == 2 or images[i].shape[0] >= 0.6 * images[i].shape[1]]
+    again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], k)) for i, k in jobs], ctx.language)
+    recs = list(recs)
+    for (i, k), r in zip(jobs, again):
+        if k != 2 and len(_MEANINGFUL_RE.findall(r.get("text") or "")) < 2:
+            continue  # 세워 읽은 결과가 한 글자면 믿지 않는다 (큰 글자 "더" 를 세워 읽어 "E"(0.89)가 나왔다)
+        if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
+            recs[i] = {**r, "flipped": True} if k == 2 else {**r, "rotated": k * 90}
+    return recs
+
+
+def text_angle(polys: list) -> float:
+    """글자 줄 사각형들의 주된 기울기(도). 긴 줄이 2개 이상 비슷한 각도를 가리킬 때만, 아니면 0."""
+    angles = []
+    for poly in polys:
+        pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+        if len(pts) < 4:
+            continue
+        edges = np.roll(pts, -1, axis=0) - pts
+        lengths = np.linalg.norm(edges, axis=1)
+        k = int(np.argmax(lengths))
+        if lengths[k] < 2 * max(float(np.min(lengths)), 1.0):
+            continue  # 글자 한두 개짜리 상자는 방향을 알 수 없다
+        dx, dy = edges[k]
+        angles.append((float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90)
+    if len(angles) < 2:
+        return 0.0
+    med = float(np.median(angles))
+    inliers = [a for a in angles if abs(a - med) <= 8]
+    return float(np.median(inliers)) if len(inliers) * 2 >= len(angles) else 0.0
+
+
+def rotate_crop(img: np.ndarray, poly) -> np.ndarray:
+    """기운 글자 줄(점 4개)을 바로 세운 줄 이미지로 펴서 자른다 (PaddleOCR 이 쓰는 방법과 같다)."""
+    import cv2
+
+    pts = np.asarray(poly, dtype=np.float32).reshape(4, 2)
+    w = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[2] - pts[3])))
+    h = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
+    if w < 2 or h < 2:
+        x1, y1 = np.maximum(pts.min(axis=0).astype(int), 0)
+        x2, y2 = pts.max(axis=0).astype(int)
+        return img[y1:max(y1 + 2, y2), x1:max(x1 + 2, x2)]
+    dst = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    out = cv2.warpPerspective(img, cv2.getPerspectiveTransform(pts, dst), (w, h),
+                              borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
+    if h / w >= 1.5:
+        out = np.rot90(out)
+    return np.ascontiguousarray(out)
+
+
+def _rotated_box(poly, angle: float) -> list[float]:
+    """사각형을 -angle 만큼 돌려(글줄을 수평으로 눕혀) 감싸는 상자."""
+    t = np.radians(-angle)
+    rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2) @ rot.T
+    return [float(pts[:, 0].min()), float(pts[:, 1].min()), float(pts[:, 0].max()), float(pts[:, 1].max())]
+
+
+def sort_tilted_lines(lines: list[dict]) -> list[dict]:
+    """기운 글줄: 수평으로 눕힌 상자(_rot_box)로 행·순서를 정한다. 저장하는 box 는 원래(수평 감싸는) 상자 그대로."""
+    tmp = [{**l, "box": l["_rot_box"], "_box": l["box"]} for l in lines]
+    out = []
+    for l in sort_lines(tmp):
+        l["box"] = l.pop("_box")
+        l.pop("_rot_box", None)
+        out.append(l)
+    return out
 
 
 # 한글 글자 바로 뒤에 붙은 세로 막대 모양 영문 한 글자(I, l, |) — 뒤에 공백·문장부호·끝이 올 때만
@@ -376,6 +482,17 @@ def join_lines(lines: list[dict]) -> str:
     return "\n".join(" ".join(t for t in parts if t) for _, parts in sorted(rows.items())).strip()
 
 
+_MEANINGFUL_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
+
+
+def _is_noise_piece(text: str) -> bool:
+    """한글·숫자 없이 기호나 영문 1~2글자뿐인 조각인지."""
+    t = re.sub(r"\s", "", text or "")
+    if re.search(r"[0-9\uac00-\ud7a3\u3131-\u318e]", t):
+        return False
+    return len(_MEANINGFUL_RE.findall(t)) <= 2 and len(t) <= 3
+
+
 def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
     """
     여러 줄의 confidence 를 블록 하나의 점수로 합친다.
@@ -388,7 +505,12 @@ def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
         return None
     if mode == "min":
         nonempty = [l for l in scored if l["text"].strip()] or scored
-        return round(min(l["confidence"] for l in nonempty), 4)
+        # 한글·숫자 없이 기호나 영문 1~2글자뿐인 조각("°", "C")은, 제대로 된 다른 줄이 있으면 점수에서 뺀다.
+        # 그림·무늬를 글자로 잡은 잡음이라 블록 전체를 실패로 만들 근거가 못 된다
+        # (실제 사례: 라면 포장지 표시사항 5줄을 0.85~1.0 으로 읽었는데 사이에 낀 "°"(0.27) 때문에 블록 전체가 실패했다).
+        # 숫자가 든 조각은 값일 수 있어 그대로 센다. 글자는 지우지 않고 결과에 남는다 ([규칙 2])
+        real = [l for l in nonempty if not _is_noise_piece(l["text"])]
+        return round(min(l["confidence"] for l in (real or nonempty)), 4)
     total = sum(len(l["text"]) for l in scored)
     if total == 0:
         return 0.0
