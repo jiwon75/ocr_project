@@ -60,6 +60,28 @@ CREATE TABLE IF NOT EXISTS text_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_text_chunks_file_id ON text_chunks(file_id);
+
+-- 표 줄 기록: 표의 줄 하나 = 행 하나. data 에 {"열 이름": "칸 글자"} JSON 을 넣는다 (app/pipeline/table_rows.py)
+-- 청크는 표를 글자로 통째로 담아서, 큰 표가 잘리면 뒤 조각에 열 이름이 없다. 여기는 줄마다 열 이름이 붙어 있다
+CREATE TABLE IF NOT EXISTS table_rows (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER NOT NULL,
+    record_index    INTEGER NOT NULL,
+    block_id        TEXT NOT NULL,
+    page            INTEGER NOT NULL,
+    source          TEXT NOT NULL,
+    row_index       INTEGER NOT NULL,
+    title           TEXT,
+    columns         TEXT NOT NULL,
+    data            TEXT NOT NULL,
+    failed_cells    INTEGER NOT NULL,
+    text            TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (file_id) REFERENCES uploaded_files(id),
+    UNIQUE (file_id, record_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_table_rows_file_id ON table_rows(file_id);
 """
 
 
@@ -177,11 +199,38 @@ def delete_text_chunks(db_path: Path, file_id: int) -> None:
         conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
 
 
+def save_table_rows(db_path: Path, file_id: int, records: list[dict]) -> None:
+    """파일 하나의 표 줄 기록을 통째로 바꿔 저장한다 (청크와 같은 이유로 갱신 대신 갈아 끼운다)."""
+    now = _now()
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM table_rows WHERE file_id = ?", (file_id,))
+        conn.executemany(
+            "INSERT INTO table_rows (file_id, record_index, block_id, page, source, row_index, title, columns, data, failed_cells, text, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(file_id, r["record_index"], r["block_id"], r["page"], r["source"], r["row"], r["title"],
+              json.dumps(r["columns"], ensure_ascii=False), json.dumps(r["values"], ensure_ascii=False),
+              r["failed_cells"], r["text"], now) for r in records],
+        )
+
+
+def delete_table_rows(db_path: Path, file_id: int) -> None:
+    """파일 전체가 실패했을 때 표 줄 기록도 지운다."""
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM table_rows WHERE file_id = ?", (file_id,))
+
+
+def get_table_rows(db_path: Path, file_id: int) -> list[dict]:
+    """file_id 의 표 줄 기록 (record_index 순). columns·data 는 다시 리스트·딕셔너리로 바꿔 돌려준다."""
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT * FROM table_rows WHERE file_id = ? ORDER BY record_index", (file_id,)).fetchall()
+    return [{**dict(r), "columns": json.loads(r["columns"]), "data": json.loads(r["data"])} for r in rows]
+
+
 def delete_document(db_path: Path, doc_id: str) -> bool:
     """
     문서 하나의 DB 기록을 모두 지운다 (게시판 [삭제]). 지운 것이 있으면 True.
     테이블끼리 연결(FOREIGN KEY)은 있지만 "부모를 지우면 자식도 같이 지우기(ON DELETE CASCADE)"가 없어서
-    자식 테이블(text_chunks → extracted_texts)부터 부모(uploaded_files) 순서로 한 트랜잭션 안에서 지운다.
+    자식 테이블(table_rows → text_chunks → extracted_texts)부터 부모(uploaded_files) 순서로 한 트랜잭션 안에서 지운다.
     (중간에 실패하면 모두 취소되어 일부만 지워진 상태가 남지 않는다)
     """
     with connect(db_path) as conn:
@@ -189,6 +238,7 @@ def delete_document(db_path: Path, doc_id: str) -> bool:
         if row is None:
             return False
         file_id = row["id"]
+        conn.execute("DELETE FROM table_rows WHERE file_id = ?", (file_id,))
         conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
         conn.execute("DELETE FROM extracted_texts WHERE file_id = ?", (file_id,))
         conn.execute("DELETE FROM uploaded_files WHERE id = ?", (file_id,))

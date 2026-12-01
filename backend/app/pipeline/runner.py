@@ -20,6 +20,7 @@ from app.config import Settings
 from app.logger import log_ctx, logger, stage_log
 from app.pipeline.errors import PipelineError, user_message
 from app.pipeline.chunking import write_chunks
+from app.pipeline.table_rows import write_records
 from app.pipeline.layout import run_layout
 from app.pipeline.merge import merge_outputs, save_to_db
 from app.pipeline.preprocess import preprocess
@@ -72,12 +73,14 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         with stage_log("merge", doc_id, name):
             text = merge_outputs(storage, settings)
             chunks = write_chunks(storage, settings)
-        logger.info(f"청크 {len(chunks)}개 생성", extra=log_ctx(doc_id, name, "merge"))
+            records = write_records(storage, settings)
+        logger.info(f"청크 {len(chunks)}개, 표 줄 기록 {len(records)}개 생성", extra=log_ctx(doc_id, name, "merge"))
 
         stage = "db"
         with stage_log("db", doc_id, name):
             save_to_db(settings, job["file_id"], name, text)
             db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
+            db.save_table_rows(settings.DB_PATH, job["file_id"], records)
 
         update_status(storage, state="done", stage="done", failed_blocks=failed)
     except PipelineError as e:
@@ -128,6 +131,7 @@ def _fail_document(settings, storage: DocStorage, job: dict, stage: str, reason:
     mark_failed(storage, stage, reason, message)
     db.delete_extracted_texts(settings.DB_PATH, job["file_id"])
     db.delete_text_chunks(settings.DB_PATH, job["file_id"])
+    db.delete_table_rows(settings.DB_PATH, job["file_id"])
     logger.error(f"파일 처리 실패: {reason} — {message}", extra=log_ctx(job["doc_id"], job["file_name"], stage))
 
 
@@ -228,10 +232,12 @@ def apply_corrections(settings: Settings, job: dict, sids: list[int]) -> dict:
 
 
 def remerge(settings: Settings, storage: DocStorage, job: dict) -> None:
-    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크)을 갱신한다 (retry·수정 후)."""
+    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크 + 표 줄 기록)을 갱신한다 (retry·수정 후)."""
     with stage_log("merge", job["doc_id"], job["file_name"]):
         text = merge_outputs(storage, settings)
         chunks = write_chunks(storage, settings)
+        records = write_records(storage, settings)
     with stage_log("db", job["doc_id"], job["file_name"]):
         save_to_db(settings, job["file_id"], job["file_name"], text)
         db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
+        db.save_table_rows(settings.DB_PATH, job["file_id"], records)

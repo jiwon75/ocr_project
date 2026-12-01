@@ -6,7 +6,8 @@
   1. 블록을 order 순서대로 담다가 CHUNK_SIZE_CHARS 를 넘으면 새 청크를 시작한다 (블록·문장 중간에서 끊지 않는다)
   2. 제목 블록은 바로 다음 블록과 붙인다 (제목만 따로 있는 청크는 검색에 쓸모가 없다)
   3. 표는 중간에서 자르지 않고 통째로 앞뒤 본문과 함께 담는다 (소제목 "2. 학력사항" + 학력 표가 한 청크에 들어가야
-     검색이 된다). 청크 하나보다 큰 표만 따로 떼어 행(줄) 단위로 나눈다
+     검색이 된다). 청크 하나보다 큰 표만 따로 떼어 행(줄) 단위로 나누고, 뒤 조각마다 머리 행(열 이름)을 다시 붙인다
+     (안 붙이면 뒤 조각의 "26.2" 가 어느 열 값인지 알 수 없다)
   4. 블록 하나가 너무 길면 문장(없으면 줄·글자) 단위로 나눈다
   5. 본문 청크는 앞 청크의 끝부분(CHUNK_OVERLAP_CHARS 글자 정도)을 앞에 겹쳐 넣어, 경계에서 문맥이 끊기지 않게 한다
   6. 각 청크에는 페이지 범위와 들어 있는 block_id 를 붙인다 → 원문 위치를 찾아갈 수 있다
@@ -24,7 +25,7 @@
 import re
 from dataclasses import dataclass, field
 
-from app.pipeline.merge import is_dropped, render_block
+from app.pipeline.merge import is_dropped, render_block, table_to_tsv
 
 SENTENCE_END_RE = re.compile(r"(?<=[.!?。…])\s+|\n+")  # 문장 끝(마침표 등 + 공백) 또는 줄바꿈
 
@@ -37,6 +38,7 @@ class Unit:
     kind: str  # "text" | "table"
     pages: list[int] = field(default_factory=list)
     block_ids: list[str] = field(default_factory=list)
+    header: str = ""  # 표의 머리 행 한 줄 (큰 표를 줄 단위로 나눌 때 뒤 조각에 다시 붙인다)
 
 
 # ---------------------------------------------------------------------
@@ -61,7 +63,7 @@ def build_units(structure: dict, results: dict[str, dict], skip_page_furniture: 
         text = render_block(block, result, "txt").strip()
         if not text:
             continue
-        unit = Unit(text, _kind(btype, result), [block["page"]], [block["block_id"]])
+        unit = Unit(text, _kind(btype, result), [block["page"]], [block["block_id"]], _header(block, result))
         if btype == "title":
             if title:  # 제목이 연달아 나오면 하나로 묶는다 (큰 제목 + 작은 제목)
                 title = _join(title, unit, "\n")
@@ -91,9 +93,19 @@ def _kind(btype: str, result: dict | None) -> str:
     return "text" if table.get("n_cols") == 1 and result.get("edited_text") is None else "table"
 
 
+def _header(block: dict, result: dict | None) -> str:
+    """표·그래프 값 표의 머리 행을 .txt 와 같은 모양(탭 구분)으로. 머리 행이 없는 표나 글로 고친 블록은 ""."""
+    if not result or result.get("edited_text") is not None:
+        return ""
+    table = result.get("chart_table") if block["type"] == "image" else result.get("table")
+    if not table or not table.get("cells") or not table.get("header_rows", 1) or (table.get("n_rows") or 0) < 2:
+        return ""
+    return table_to_tsv(block["block_id"], table).split("\n", 1)[0]
+
+
 def _join(a: Unit, b: Unit, sep: str) -> Unit:
-    """두 덩어리를 붙인다. 종류는 뒤쪽(본문/표)을 따른다."""
-    return Unit(a.text + sep + b.text, b.kind, _unique(a.pages + b.pages), _unique(a.block_ids + b.block_ids))
+    """두 덩어리를 붙인다. 종류·머리 행은 뒤쪽(본문/표)을 따른다."""
+    return Unit(a.text + sep + b.text, b.kind, _unique(a.pages + b.pages), _unique(a.block_ids + b.block_ids), b.header)
 
 
 def _unique(items: list) -> list:
@@ -112,6 +124,10 @@ def split_long(unit: Unit, max_chars: int) -> list[Unit]:
     """
     if len(unit.text) <= max_chars:
         return [unit]
+    # 표 뒤 조각에 머리 행을 다시 붙인다. 머리 행이 너무 길면(조각의 절반 넘게) 붙이지 않는다
+    header = unit.header if unit.kind == "table" and unit.header and len(unit.header) * 2 <= max_chars else ""
+    if header:
+        max_chars -= len(header) + 1
     if unit.kind == "table":
         pieces = unit.text.split("\n")
         sep = "\n"
@@ -130,7 +146,9 @@ def split_long(unit: Unit, max_chars: int) -> list[Unit]:
                 current = current + sep + small if current else small
     if current:
         parts.append(current)
-    return [Unit(p, unit.kind, list(unit.pages), list(unit.block_ids)) for p in parts]
+    if header:
+        parts = [p if i == 0 or p.startswith(header + "\n") else header + "\n" + p for i, p in enumerate(parts)]
+    return [Unit(p, unit.kind, list(unit.pages), list(unit.block_ids), unit.header) for p in parts]
 
 
 def _hard_cut(text: str, max_chars: int) -> list[str]:
