@@ -195,10 +195,11 @@ def _recognize(settings, prompt: str, image_path, block: dict, result: dict) -> 
     블록 이미지를 비전 모델로 읽는다. 글자가 많은 그림 블록은 칸·카드 조각으로 나눠(전처리) 조각마다 읽고,
     우리가 자른 순서대로 이어 붙인다(후처리). 순서를 모델이 아니라 우리가 정한다.
     표 블록은 행·열을 지켜야 해서, 글 블록은 이미 작아서 나누지 않는다.
+    그래프(chart)도 나누지 않는다: 자르면 축 눈금·막대 값·항목 이름이 다른 조각으로 흩어진다 (그림 속 글자 순서와 같은 예외).
     """
     image = image_path.read_bytes()
     lines = result.get("lines") or []
-    if (block["type"] != "image" or not getattr(settings, "AI_OCR_SPLIT_IMAGES", False)
+    if (block["type"] != "image" or block.get("label") == "chart" or not getattr(settings, "AI_OCR_SPLIT_IMAGES", False)
             or len(lines) <= settings.AI_OCR_SPLIT_MAX_LINES):
         return ollama.chat_image(settings, OCR_SYSTEM, prompt, image).strip()
     with Image.open(image_path) as img:

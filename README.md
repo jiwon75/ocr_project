@@ -263,7 +263,7 @@ ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.c
 | `AI_OCR_UPSCALE_BELOW` / `AI_OCR_UPSCALE_TARGET_SIDE` | 1000 / 1200 | 작은 블록은 긴 변이 기준보다 짧으면 AI OCR 전에 최대 3배, 목표 크기까지 확대하고 약하게 선명하게 한다. 원본에 없던 세부 정보까지 복원하는 것은 아니며, 인식 결과가 좋아지는지 비교가 필요하다. 0 이면 확대하지 않음 |
 | `AI_OCR_NUM_CTX` | 8192 | AI OCR 요청의 최대 토큰 수 (Ollama 기본 4096) |
 | `AI_OCR_SPLIT_IMAGES` | true | 글자가 많은 그림 블록을 칸·카드 조각으로 나눠 조각마다 AI 에 보내고 자른 순서대로 이어 붙임 (그림 전체를 보내면 작은 글씨가 뭉개지고 중간을 빼먹음). 조각마다 한 번씩 부르므로 느려짐 |
-| `AI_OCR_SPLIT_MAX_LINES` | 12 | 조각 하나의 PaddleOCR 줄 수가 이 값 이하가 될 때까지 나눔. 표·글 블록은 나누지 않음 |
+| `AI_OCR_SPLIT_MAX_LINES` | 12 | 조각 하나의 PaddleOCR 줄 수가 이 값 이하가 될 때까지 나눔. 표·글 블록과 그래프(chart)는 나누지 않음 |
 | `OLLAMA_TIMEOUT_SEC` | 300 | 요청 하나 최대 대기 시간 |
 | `LLM_CHUNK_CHARS` | 2500 | 긴 문서를 이 글자 수씩 나눠 보낸다 (요약은 부분 요약 → 합치기) |
 | `LLM_CORRECTION_MIN_SIMILARITY` | 0.6 | 교정 제안이 원래 글자와 (자모 기준) 이만큼 닮아야 받아 준다 |

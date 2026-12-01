@@ -378,3 +378,6 @@ def test_ai_ocr_reads_big_image_piece_by_piece(settings, tmp_path, monkeypatch):
     calls.clear()
     jobs._recognize(settings, "읽어 주세요.", path, {**block, "type": "table"}, {"lines": lines})
     assert len(calls) == 1
+    calls.clear()
+    jobs._recognize(settings, "읽어 주세요.", path, {**block, "label": "chart"}, {"lines": lines})
+    assert len(calls) == 1  # 그래프는 자르면 눈금·값·이름이 흩어지므로 통째로
