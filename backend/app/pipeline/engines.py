@@ -50,6 +50,39 @@ def pick_language(cands: dict[str, dict], ko_threshold: float) -> str:
     return max(cands, key=lambda lang: cands[lang]["confidence"])
 
 
+def _reading_score(engines, image: np.ndarray, max_lines: int = 8) -> float:
+    """이미지에서 긴 글줄 몇 개를 그대로(돌리지 않고) 읽어 본 글자 수 가중 평균 신뢰도. 글자가 없으면 0."""
+    h, w = image.shape[:2]
+    boxes = sorted(engines.detect_text(image), key=lambda b: -(b[2] - b[0]))[:max_lines]
+    crops = [image[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for b in boxes]
+    crops = [c for c in crops if c.shape[0] >= 2 and c.shape[1] >= 2]
+    if not crops:
+        return 0.0
+    recs = engines.recognize(crops, "auto")
+    total = sum(len((r.get("text") or "").strip()) for r in recs)
+    if total == 0:
+        return 0.0
+    return sum((r.get("confidence") or 0.0) * len((r.get("text") or "").strip()) for r in recs) / total
+
+
+def rotation_reads_better(engines, original: np.ndarray, rotated: np.ndarray, margin: float = 0.05) -> bool:
+    """
+    방향 판별 모델이 페이지를 돌리라고 할 때, 돌린 쪽에서 글자가 실제로 더 잘 읽히는지 확인한다.
+    (실제 사례: 똑바로 선 막대그래프 "연령대별 여가 활동 비율" 을 모델이 180° 뒤집힌 문서로 판단해 페이지가 거꾸로 돌아갔다.
+     이 모델은 글자가 빽빽한 문서용이라, 글자가 적고 막대·축이 대부분인 그림은 위아래를 헷갈린다)
+    원래 방향과 돌린 방향에서 긴 글줄 몇 개를 읽어, 돌린 쪽 신뢰도가 margin 넘게 높을 때만 돌린다.
+    읽어 볼 글자가 양쪽 다 없으면 모델 판단을 따른다.
+    """
+    try:
+        before, after = _reading_score(engines, original), _reading_score(engines, rotated)
+    except Exception as exc:
+        _LOGGER.warning("방향 확인용 글자 읽기에 실패해 모델 판단을 따릅니다: %s: %s", type(exc).__name__, exc)
+        return True
+    if before == 0.0 and after == 0.0:
+        return True
+    return after > before + margin
+
+
 class PaddleEngines:
     """
     모든 OCR 모델을 한 번에 불러 들고 있는 객체.
@@ -119,8 +152,12 @@ class PaddleEngines:
                     scores = result.get("scores", [])
                     confidence = float(scores[0]) if len(scores) else 0.0
                     if angle in (90, 180, 270) and confidence >= 0.85:
-                        corrected = np.asarray(Image.fromarray(corrected).rotate(angle, expand=True, fillcolor=(255, 255, 255)).convert("RGB"))
-                        info["right_angle_degrees"] = angle
+                        rotated = np.asarray(Image.fromarray(corrected).rotate(angle, expand=True, fillcolor=(255, 255, 255)).convert("RGB"))
+                        if rotation_reads_better(self, corrected, rotated):
+                            corrected = rotated
+                            info["right_angle_degrees"] = angle
+                        else:
+                            info["rejected_right_angle_degrees"] = angle
             except Exception as exc:
                 _LOGGER.warning("문서 방향 판별에 실패해 기울기 보정만 시도합니다: %s: %s", type(exc).__name__, exc)
 
@@ -258,11 +295,13 @@ class PaddleEngines:
     def detect_text_polys(self, crop_rgb: np.ndarray) -> list[list[list[float]]]:
         """
         받는 값: 블록 crop 이미지
-        돌려주는 값: 글자 줄마다 기울어진 사각형의 꼭짓점 4개 [[x, y] × 4] (왼쪽 위부터 시계 방향, crop 기준 좌표)
+        돌려주는 값: 글자 줄 사각형(점 4개, 시계 방향) 목록 [[[x, y] × 4], ...] (crop 기준 좌표)
+        사진처럼 글줄이 기울어져 있을 때 줄을 바로 세워 읽고, 기울어진 방향으로 줄을 나누는 데 쓴다 (processors/common.ocr_lines)
         """
         res = self.det_model.predict(self._bgr(crop_rgb), batch_size=1)
         polys = res[0].json["res"]["dt_polys"] if res else []
-        return [[[float(x), float(y)] for x, y in poly] for poly in polys]
+        return [[[float(x), float(y)] for x, y in np.asarray(poly, dtype=float).reshape(-1, 2)[:4]] for poly in polys
+                if np.asarray(poly).size >= 8]
 
     def recognize(self, line_images: list[np.ndarray], language: str) -> list[dict]:
         """

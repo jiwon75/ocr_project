@@ -210,7 +210,7 @@ export default function BlockItem({ block, selected, onSelect, onRetry, onEdit, 
       )}
 
       {block.type === 'image' && r?.chart_table && <TableView blockId={block.block_id} result={{ table: r.chart_table }} />}
-      {block.type === 'image' && r?.ocr_text && !r?.chart_table && <p className="sub" style={{ whiteSpace: 'pre-line' }}>그림 속 글자: {r.ocr_text}</p>}
+      {block.type === 'image' && r?.ocr_text && !r?.chart_table && <p className="sub ocr-text">그림 속 글자:{'\n'}{r.ocr_text}</p>}
 
       <div className="row actions">
         {!editing && !pending && r && (
