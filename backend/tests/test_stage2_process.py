@@ -889,3 +889,30 @@ def test_end_labels_to_table_uses_last_category():
     for c in end_labels_to_table(lines, 0.8)["cells"]:
         rows.setdefault(c["row"], []).append(c["text"])
     assert rows == {0: ["구분", "2023"], 1: ["China", "69.70%"], 2: ["United States", "14.16%"]}
+
+
+def test_dark_background_only_for_dark_solid_images():
+    """
+    어두운 단색 바탕 그림(보도자료 배너)만 색 뒤집기 대상. 흰 바탕, 일부만 어두운 그림, 사진처럼 섞인 바탕은 아니다.
+    실제 사례: 검정 바탕 배너 "국민안전 플러스" 의 굵은 노란 "플러스" 가 조각나 잡음으로 버려졌다 (뒤집으면 "플러스" 0.96).
+    """
+    import numpy as np
+
+    from app.pipeline.processors.image import _read_score, dark_background
+
+    banner = np.zeros((200, 600, 3), np.uint8)
+    banner[60:140, 100:500] = (250, 200, 60)  # 노란 글자 자리
+    assert dark_background(banner)
+    assert not dark_background(np.full((200, 600, 3), 255, np.uint8))  # 흰 바탕
+    half = np.full((200, 600, 3), 255, np.uint8)
+    half[:, :300] = 0  # 왼쪽만 어두움 → 어두운 비율 부족
+    assert not dark_background(half)
+    noisy = np.random.default_rng(0).integers(0, 160, (200, 600, 3)).astype(np.uint8)  # 고르지 않은 어두운 사진
+    assert not dark_background(noisy)
+
+    class S:
+        IMAGE_OCR_MIN_CONFIDENCE = 0.8
+
+    good = [{"text": "국민안전", "confidence": 0.99}, {"text": "플러스", "confidence": 0.96}]
+    bad = [{"text": "국민안전", "confidence": 0.99}, {"text": "MI.", "confidence": 0.52}, {"text": "7", "confidence": 0.63}]
+    assert _read_score(good, S) > _read_score(bad, S)

@@ -786,6 +786,27 @@ def pie_legend_to_table(lines: list[dict], threshold: float) -> dict | None:
     return {"n_rows": len(pairs) + 1, "n_cols": 2, "cells": cells}
 
 
+def dark_background(img: np.ndarray) -> bool:
+    """
+    바탕이 어두운 단색 그림인지: 가장자리 3% 띠의 밝기가 80 미만이고, 80% 이상이 어둡고(100 미만), 고르게(흩어짐 30 미만) 어둡다.
+    저장된 그림 160개를 재 보니 배너 4개만 0~31 이고 나머지는 96 이상(사진 섞인 것 96~191, 흰 바탕 192~)이라 80 으로 나눴다.
+    사진처럼 일부만 어둡거나 밝고 어두운 게 섞인 그림은 빼려고 어두운 비율·흩어짐도 함께 본다.
+    """
+    if img is None or img.ndim < 2 or min(img.shape[:2]) < 10:
+        return False
+    gray = img[..., :3].mean(axis=2) if img.ndim == 3 else img.astype(float)
+    k = max(2, int(0.03 * min(gray.shape)))
+    ring = np.concatenate([gray[:k].ravel(), gray[-k:].ravel(), gray[:, :k].ravel(), gray[:, -k:].ravel()])
+    return float(np.median(ring)) < 80 and float((ring < 100).mean()) >= 0.8 and float(ring.std()) < 30
+
+
+def _read_score(lines: list[dict], settings) -> float:
+    """잘 읽힌 정도: 잡음 거르기를 통과하는 줄(신뢰도 기준 이상)의 글자 수 × 신뢰도 합."""
+    floor = getattr(settings, "IMAGE_OCR_MIN_CONFIDENCE", 0.8)
+    return sum(len((l.get("text") or "").strip()) * (l.get("confidence") or 0)
+               for l in lines if (l.get("confidence") or 0) >= floor)
+
+
 def _is_year(text: str) -> bool:
     t = text.strip()
     return t.isdigit() and len(t) == 4 and 1900 <= int(t) <= 2100
@@ -932,6 +953,13 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     if crop is not None:
         try:
             lines = ocr_lines(ctx, crop)
+            if getattr(ctx.settings, "IMAGE_OCR_INVERT_DARK", False) and dark_background(crop):
+                # 어두운 바탕 그림: 색을 뒤집은 그림도 읽어 더 잘 읽힌 쪽을 쓴다 (글자 위치는 같다).
+                # 표 변환의 색 판단(범례·막대 색)은 아래에서 원본 crop 으로 한다
+                inverted = ocr_lines(ctx, 255 - crop)
+                if _read_score(inverted, ctx.settings) > _read_score(lines, ctx.settings):
+                    lines = inverted
+                    result["ocr_inverted"] = True
         except Exception as e:  # 그림 속 글자는 덤이므로, OCR 이 실패해도 이미지 저장 자체는 성공으로 둔다
             ocr_error = f"{type(e).__name__}: {e}"
 
