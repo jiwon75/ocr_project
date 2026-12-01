@@ -764,3 +764,21 @@ def test_line_to_table_series_by_line_color():
     rows = _rows_of(line_to_table(sort_lines(lines), 0.8, img))
     assert rows == {0: ["구분", "수출", "수입"], 1: ["1분기", "1,520", "1,480"],
                     2: ["2분기", "1,580", "1,600"], 3: ["3분기", "1,720", None]}
+
+
+def test_pie_legend_to_table_name_value_labels():
+    """
+    실제 사례(테스트 원그래프 "출퇴근 교통수단 비율"): 조각 위 숫자는 못 읽었지만 범례 "지하철38.5%" 처럼 이름·비율이 붙어 있었다.
+    이름+비율 줄이 3개 이상이고 합이 100(±1.5)이면 | 항목 | 비율 | 표. 하나라도 잘못 읽혀 합이 안 맞으면 표를 만들지 않는다.
+    """
+    from app.pipeline.processors.image import pie_legend_to_table
+
+    def L(t, y):
+        return {"text": t, "confidence": 0.99, "box": [600, y, 760, y + 25], "row": y}
+
+    lines = [L("지하철38.5%", 150), L("버스27.1%", 190), L("자가용22.4%", 230), L("자전거6.8%", 270), L("도보5.2%", 310),
+             {"text": "27.1", "confidence": 0.99, "box": [280, 370, 350, 400], "row": 370}]  # 조각 위 숫자는 쓰지 않는다
+    assert _rows_of(pie_legend_to_table(lines, 0.8)) == {
+        0: ["항목", "비율"], 1: ["지하철", "38.5"], 2: ["버스", "27.1"], 3: ["자가용", "22.4"], 4: ["자전거", "6.8"], 5: ["도보", "5.2"]}
+    lines[4] = L("도보5.%", 310)  # OCR 이 숫자 하나를 빠뜨림 → 합 94.8
+    assert pie_legend_to_table(lines, 0.8) is None

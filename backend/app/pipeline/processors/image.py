@@ -457,6 +457,37 @@ def line_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = 
     return {"n_rows": len(cats) + 1, "n_cols": len(legend) + 1, "cells": cells}
 
 
+def pie_legend_to_table(lines: list[dict], threshold: float) -> dict | None:
+    """
+    원그래프·도넛 → 표 (| 항목 | 비율 |): 한 줄에 이름과 비율이 붙어 있는 이름표("지하철38.5%", "1인가구 34.5%")를 모은다.
+    3개 이상이고 비율 합이 100(±1.5)일 때만 원그래프로 본다 (다른 글을 원그래프로 잘못 보지 않게). 모양이 안 맞으면 None.
+    실제 사례(테스트 "출퇴근 교통수단 비율"): 조각 위 흰 숫자는 거의 못 읽었지만 오른쪽 범례에 이름·비율이 모두 있었다.
+    기존 parse_pie 는 조각 위 숫자와 그 위 이름을 짝짓는 방식이라 이 모양을 못 읽었다.
+    """
+    from app.pipeline.charts import tokenize
+
+    pairs = []
+    for l in lines:
+        if (l.get("confidence") or 0) < threshold:
+            continue
+        toks = tokenize([l])
+        if len(toks) == 2 and toks[0]["kind"] == "word" and toks[1]["kind"] == "num" and _LETTER_RE.search(toks[0]["text"]):
+            pairs.append((toks[0]["text"].strip(), toks[1]["text"].strip().rstrip("%"), l))
+    if len(pairs) < 3 or len({n for n, _, _ in pairs}) != len(pairs):
+        return None
+    try:
+        total = sum(float(v.replace(",", ".")) for _, v, _ in pairs)
+    except ValueError:
+        return None
+    if abs(total - 100) > 1.5:
+        return None
+    pairs.sort(key=lambda p: (_cy(p[2]), _cx(p[2])))
+    cells = [_cell(0, 0, "항목", threshold), _cell(0, 1, "비율", threshold)]
+    for r, (name, value, l) in enumerate(pairs, start=1):
+        cells += [_cell(r, 0, name, threshold, l.get("confidence")), _cell(r, 1, value, threshold, l.get("confidence"))]
+    return {"n_rows": len(pairs) + 1, "n_cols": 2, "cells": cells}
+
+
 def _is_year(text: str) -> bool:
     t = text.strip()
     return t.isdigit() and len(t) == 4 and 1900 <= int(t) <= 2100
@@ -611,13 +642,14 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
         chart = (chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
-                 or line_to_table(lines, threshold, crop))
+                 or line_to_table(lines, threshold, crop) or pie_legend_to_table(lines, threshold))
     elif chart is None and block.get("source") == "hwp" and lines:
         # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
         # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
         # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
         chart = _hwp_chart(chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
-                           or line_to_table(lines, threshold, crop) or parse_pie(lines, threshold), lines)
+                           or line_to_table(lines, threshold, crop) or parse_pie(lines, threshold)
+                           or pie_legend_to_table(lines, threshold), lines)
 
     # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
     # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다).
