@@ -325,17 +325,17 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         min_h = min(page_rgb.shape[:2]) * min_height_ratio
         tall = [b for b in loose if b[3] - b[1] >= min_h]
         # 단 사이 틈에서 잘린 상자도 있어서, 가운데 점 대신 겹치는지로 본다
-        groups = [g for g in _group_loose(loose, blocks)
+        groups = [(g, v) for g, v in _group_loose(loose, blocks)
                   if any(min(b[2], g[2]) > max(b[0], g[0]) and min(b[3], g[3]) - max(b[1], g[1]) >= min_h for b in tall)]
     else:
         groups = _group_loose(loose, blocks)
     if page_rgb is not None:
-        groups = [t for g in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
-    groups = [g for g in groups if not _extend_neighbor_block(g, loose, blocks, detected)]
+        groups = [(t, v) for g, v in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
+    groups = [(g, v) for g, v in groups if not _extend_neighbor_block(g, v, loose, blocks, detected)]
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}
-        for g in groups
+        for g, _ in groups
     ]
 
 
@@ -345,9 +345,9 @@ def _column_cuts(blocks: list[dict]) -> list[float]:
     return [(max(x["bbox"][2] for x in a) + min(x["bbox"][0] for x in b)) / 2 for a, b in zip(cols, cols[1:])]
 
 
-def _group_loose(boxes: list[list[float]], blocks: list[dict]) -> list[list[float]]:
+def _group_loose(boxes: list[list[float]], blocks: list[dict]) -> list[tuple[list[float], bool]]:
     """
-    블록 밖 글줄을 글 묶음으로 묶는다. 묶기 전에 나눠 둔다:
+    블록 밖 글줄을 글 묶음으로 묶는다. 돌려주는 값: [(묶음 상자, 세로 글인지)]. 묶기 전에 나눠 둔다:
       - 단(열)마다: 레이아웃 모델의 블록들이 세로 틈으로 여러 단으로 나뉘면 그 틈을 넘어 묶지 않는다.
         틈에 걸친 상자는 틈에서 잘라 양쪽 단에 나눠 넣는다
         (실제 사례: 라면 스틱 포장지 두 개를 나란히 찍은 사진 — 로고·제목·표시사항은 스틱마다 따로 잡혔는데,
@@ -366,18 +366,23 @@ def _group_loose(boxes: list[list[float]], blocks: list[dict]) -> list[list[floa
             if piece[2] - piece[0] >= 0.5 * min(b[2] - b[0], b[3] - b[1]):
                 col.append(piece if piece != b else b)
         for vertical in (False, True):
-            part = [b for b in col if (b[3] - b[1] > 2.5 * (b[2] - b[0])) == vertical]
+            part = [b for b in col if _is_vertical_box(b) == vertical]
             for g in _group_boxes(part, 0.6, hgap_ratio=1.0):
-                out.append([max(g[0], lo), g[1], min(g[2], hi), g[3]])
+                out.append(([max(g[0], lo), g[1], min(g[2], hi), g[3]], vertical))
     return out
+
+
+def _is_vertical_box(b: list[float]) -> bool:
+    """세로 글줄 상자인지(높이 > 폭 × 2.5). 큰 글자 한두 개는 세로로 조금 길어도 가로 쪽으로 본다."""
+    return b[3] - b[1] > 2.5 * (b[2] - b[0])
 
 
 def _is_vertical(boxes: list[list[float]]) -> bool:
     """글줄 상자 대부분이 세로로 긴지(세로쓰기·90° 돌아간 글)."""
-    return sum(1 for b in boxes if b[3] - b[1] > 1.5 * (b[2] - b[0])) * 2 > len(boxes)
+    return sum(1 for b in boxes if _is_vertical_box(b)) * 2 > len(boxes)
 
 
-def _extend_neighbor_block(g: list[float], boxes: list[list[float]], blocks: list[dict],
+def _extend_neighbor_block(g: list[float], vertical: bool, boxes: list[list[float]], blocks: list[dict],
                            all_boxes: list[list[float]] | None = None) -> bool:
     """
     레이아웃 모델의 글 블록 바로 옆(또는 아래)에 붙은 글 묶음은 따로 블록을 만들지 않고 그 블록을 넓혀 합친다. 합쳤으면 True.
@@ -386,11 +391,13 @@ def _extend_neighbor_block(g: list[float], boxes: list[list[float]], blocks: lis
     붙었다고 보는 기준: 다음 줄이 오는 쪽(가로 글은 아래·위, 세로 글은 옆)으로 틈이 줄 굵기(가로 글은 높이, 세로 글은 폭)
     가운데값보다 작고, 줄 방향으로 서로 절반 넘게 겹치고, 블록 안 글줄과 방향(가로·세로)이 같을 때.
     """
-    members = [b for b in boxes if _inside(b, g)]
+    # 묶음 상자는 아이콘을 빼며 줄어들었을 수 있어, 가운데 점 대신 겹치는 상자를 본다
+    # (실제 사례: 표시사항 안 조각 묶음이 줄어든 뒤 가운데 점이 든 상자가 없어 합쳐지지 않고 블록 안 블록이 됐다)
+    members = [b for b in boxes if min(b[2], g[2]) > max(b[0], g[0]) and min(b[3], g[3]) > max(b[1], g[1])
+               and _is_vertical_box(b) == vertical]
     if not members:
         return False
     thick = sorted(min(b[2] - b[0], b[3] - b[1]) for b in members)[len(members) // 2]
-    vertical = _is_vertical(members)
     ax = 0 if vertical else 1  # 세로 글의 다음 줄은 옆, 가로 글의 다음 줄은 아래·위
     lo, hi, olo, ohi = ax, ax + 2, 1 - ax, 3 - ax
     for blk in blocks:
@@ -835,6 +842,23 @@ def split_screen_photos(engines, page_rgb: np.ndarray, blocks: list[dict], min_a
     return out
 
 
+def drop_nested_text_blocks(blocks: list[dict]) -> list[dict]:
+    """
+    글 블록 안에 거의 다(80% 이상) 들어간 다른 글 블록을 뺀다. 바깥 블록을 읽을 때 그 글자도 함께 읽히므로 따로 두면
+    같은 글이 두 번 나오고 화면에서도 블록 안에 블록이 겹쳐 보인다.
+    (실제 사례: 라면 포장지 표시사항 블록 안에 표시사항 조각 블록이 또 잡혔다)
+    """
+    texty = ("text", "title", "caption")
+    out = []
+    for b in blocks:
+        inside = b["type"] in texty and any(
+            o is not b and o["type"] in texty and _area(o["bbox"]) > _area(b["bbox"]) and _mostly_inside(b["bbox"], o["bbox"], 0.8)
+            for o in blocks)
+        if not inside:
+            out.append(b)
+    return out
+
+
 def absorb_diagram_text(blocks: list[dict]) -> list[dict]:
     """
     그림 블록 안에 글 블록이 들어 있으면(표는 없음) 그 그림은 설명 글이 붙은 도식이다. 글 블록을 그림 블록에 합친다.
@@ -917,6 +941,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
         ]
     elif sweep_uncovered and not page_info.get("text_layer"):
         blocks += uncovered_text_blocks(engines, page_rgb, blocks, "ocr", sweep_min_height_ratio)
+        blocks = drop_nested_text_blocks(blocks)
     elif sweep_uncovered and pdf_path is not None:
         from app.pipeline.preprocess import pdf_words_in_bbox
 

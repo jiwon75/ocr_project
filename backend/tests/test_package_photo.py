@@ -78,3 +78,24 @@ def test_logo_text_rotated_90_is_read():
     recs = read_either_way(ctx, [img])
     assert recs[0]["text"] == "오뚜기"
     assert recs[0].get("rotated") in (90, 270) or recs[0].get("flipped")
+
+
+def test_vertical_piece_and_lower_text_are_not_nested():
+    """표시사항 안 세로 조각은 표시사항 블록에 합쳐지고, 그 아래 가로 글씨는 합쳐지지 않고 따로 블록이 된다 (블록 안 블록 없음)."""
+    from app.pipeline.layout import detect_page_blocks
+
+    class E(Engines):
+        def detect_layout(self, page):
+            return [{"label": b["label"], "score": 0.9, "bbox": b["bbox"]} for b in BLOCKS]
+
+    page = np.zeros((4000, 1848, 3), dtype=np.uint8)
+    out = detect_page_blocks(E(), page, {"page": 1, "text_layer": False}, sweep_uncovered=True, sweep_min_height_ratio=0.03)
+    boxes = [b["bbox"] for b in out]
+    assert [603.0, 2461.0, 880.0, 3184.0] in boxes  # 표시사항 상자
+    assert [560.0, 3200.0, 900.0, 3400.0] in boxes  # 그 아래 거꾸로 된 "롱~스틱"
+    for a in boxes:
+        for b in boxes:
+            if a is not b:
+                iw = min(a[2], b[2]) - max(a[0], b[0])
+                ih = min(a[3], b[3]) - max(a[1], b[1])
+                assert not (iw > 0 and ih > 0 and iw * ih >= 0.8 * (a[2] - a[0]) * (a[3] - a[1])), (a, b)
