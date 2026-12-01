@@ -341,3 +341,18 @@ def test_hwpx_picture_inside_table_cell(tmp_path):
     blocks = parse_hwpx(path)
     assert [b["type"] for b in blocks] == ["table", "image"]
     assert blocks[1]["image_bytes"].startswith(b"\x89PNG") and blocks[1]["image_ext"] == "png"
+
+
+def test_hwp_picture_only_table_becomes_picture():
+    """그림만 담고 칸 글자가 하나도 없는 표(그림을 놓으려고 쓴 틀)는 빈 표 대신 그림만 남긴다."""
+    data = b"".join([
+        _record(66, 0, b"\0" * 8),
+        _record(71, 1, b"tbl "[::-1] + b"\0" * 4),
+        _record(77, 2, struct.pack("<IHH", 0, 1, 1)),
+        _record(72, 2, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHHH", 0, 0, 1, 1) + b"\0" * 8),
+        _record(66, 2, b"\0" * 8),
+        _record(71, 3, b"gso "[::-1] + b"\0" * 4),
+        _picture_rec(5, 1),
+    ])
+    blocks = parse_hwp_records(data, {1: (_JPG, "jpg")})
+    assert [b["type"] for b in blocks] == ["image"]

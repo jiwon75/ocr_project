@@ -7,21 +7,18 @@
  * 이미지 위에 같은 크기의 SVG 를 겹쳐 놓고 viewBox 를 "원본 픽셀 크기"로 맞춘다.
  * 그러면 화면에서 이미지가 줄어들어도 SVG 도 같은 비율로 줄어서, 서버가 준 픽셀 좌표를 그대로 쓸 수 있다.
  *
- * [규칙 3] bbox 가 null 인 블록(HWP 등)은 위치를 모르므로 상자를 그리지 않는다 (오른쪽 텍스트에만 나온다).
+ * [규칙 3] bbox 가 null 인 블록은 위치를 모르므로 상자를 그리지 않는다.
+ * 페이지 그림이 아예 없는 문서(HWP/HWPX)는 상자 대신 블록을 문서 모양으로 펼쳐 보여 준다 (DocumentView).
  */
 import { api } from '../api/client'
 import { BLOCK_TYPES } from '../config'
+import DocumentView from './DocumentView'
 
 export default function PageViewer({ docId, pages, blocks, selectedId, onSelect, registerBox }) {
   const drawable = pages.filter((p) => p.width && p.height)
   if (drawable.length === 0) {
-    return (
-      <div className="no-pages">
-        이 문서(HWP/HWPX)는 원본 페이지 이미지와 위치 정보가 없어서 상자를 그릴 수 없습니다.
-        <br />
-        오른쪽 텍스트에서 내용을 확인하세요.
-      </div>
-    )
+    // HWP/HWPX: 페이지 그림과 위치가 없으므로 꺼낸 블록을 문서 모양으로 펼쳐 보여 준다 (DocumentView)
+    return <DocumentView blocks={blocks} selectedId={selectedId} onSelect={onSelect} registerBox={registerBox} />
   }
 
   return (

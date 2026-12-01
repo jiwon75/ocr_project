@@ -60,7 +60,7 @@ function cellWithSubTables(c) {
  * 표 블록 결과(result.table)를 HTML 표로 그린다. 병합 칸(rowspan/colspan)도 그대로 살린다.
  * 표 제목(caption)은 표 위에, 칸 밖 글자(자막 등, outside_text)는 표 아래에 둔다 — 다운로드 결과와 같은 순서.
  */
-function TableView({ blockId, result }) {
+export function TableView({ blockId, result }) {
   const { n_rows: nRows, cells, caption } = result.table
   // 표 위 글자(제목·배너). 예전 결과는 caption 한 조각만 있다
   const head = [...(caption ? [caption] : []), ...(result.table.head_text ?? [])]

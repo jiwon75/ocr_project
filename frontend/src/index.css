@@ -480,6 +480,77 @@ select {
 .bbox:hover rect:first-child {
   fill-opacity: 0.2;
 }
+/* HWP/HWPX 왼쪽: 꺼낸 블록을 문서 모양으로 (DocumentView) */
+.doc-view {
+  max-width: 820px;
+  margin: 0 auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  padding: 28px 32px;
+  line-height: 1.7;
+}
+.doc-view-note {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 0 16px;
+}
+.doc-block {
+  position: relative;
+  border: 1px dashed transparent;
+  border-radius: 4px;
+  padding: 2px 6px;
+  margin: 0 -6px 8px;
+  cursor: pointer;
+}
+.doc-block:hover {
+  border-color: var(--block-color);
+}
+.doc-block.selected {
+  border: 2px solid var(--block-color);
+  background: color-mix(in srgb, var(--block-color) 8%, transparent);
+}
+.doc-block.failed {
+  border: 1px dashed #e03131;
+}
+.doc-block p,
+.doc-block h3 {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.doc-block h3 {
+  font-size: 17px;
+}
+.doc-block img {
+  display: block;
+  max-width: 100%;
+  margin: 4px auto;
+}
+.doc-header,
+.doc-footer {
+  font-size: 12px;
+  color: var(--muted);
+}
+.doc-image-missing {
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  background: #f1f3f5;
+}
+.doc-block-id {
+  display: none;
+  position: absolute;
+  top: -10px;
+  right: 4px;
+  font-size: 11px;
+  padding: 0 4px;
+  color: #fff;
+  background: var(--block-color);
+  border-radius: 3px;
+}
+.doc-block:hover .doc-block-id,
+.doc-block.selected .doc-block-id {
+  display: block;
+}
 .no-pages {
   padding: 40px 20px;
   text-align: center;
