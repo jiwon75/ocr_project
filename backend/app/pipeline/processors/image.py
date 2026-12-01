@@ -13,7 +13,6 @@ from app.pipeline.processors.common import (
     ProcessContext,
     aggregate_confidence,
     base_result,
-    column_order,
     crop_block,
     join_lines,
     now,
@@ -175,6 +174,7 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     if crop is not None:
         try:
             lines = ocr_lines(ctx, crop)
+            lines = _sort_image_reading_order(lines)
         except Exception as e:  # 그림 속 글자는 덤이므로, OCR 이 실패해도 이미지 저장 자체는 성공으로 둔다
             ocr_error = f"{type(e).__name__}: {e}"
 
@@ -195,10 +195,7 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         status="done",
         chart_table=chart,
         image_path=str(image_path.name) if image_path.exists() else None,
-        # 그림 속 글자는 칸(단) 단위 순서로 (인포그래픽·도식의 칸이나 상자가 줄마다 섞이지 않게).
-        # 그래프는 예전 줄 순서: 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스럽고, 칸으로 자르면 값과 눈금이 뒤섞였다
-        # (저장된 그림 40개 비교: 도식·ERD·2×2 상자는 좋아지고, 막대·꺾은선 그래프는 나빠짐). 저장하는 lines 는 원래 순서 그대로
-        ocr_text=join_lines(lines if is_chart else column_order(lines)),
+        ocr_text=join_lines(lines),
         ocr_confidence=aggregate_confidence(lines, ctx.settings.OCR_CONFIDENCE_AGG),
         lines=lines,
         ocr_dropped_lines=dropped,
@@ -207,3 +204,40 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         processed_at=now(),
     )
     return result
+
+def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
+    """인포그래픽처럼 여러 열이 있는 그림은 행 단위가 아니라 열 단위로 읽는다."""
+    if len(lines) < 6:
+        return lines
+
+    # 문서 본문 레이아웃에서 쓰는 XY-cut 정렬을 OCR 줄에도 적용한다.
+    # 세로 여백으로 먼저 위/아래를 나눈 뒤, 각 영역의 가로 여백으로 열을 구분한다.
+    from app.pipeline.layout import sort_reading_order
+
+    items = [{**line, "bbox": line.get("sort_box") or line["box"], "_ocr_index": index}
+             for index, line in enumerate(lines)]
+    ordered = sort_reading_order(items)
+    if [line["_ocr_index"] for line in ordered] == list(range(len(lines))):
+        return lines
+
+    # 열을 바꿀 때 세로 위치가 위로 되돌아가므로, 원래 같은 행(row)이던 조각은
+    # 각 열 안에서만 다시 합쳐지도록 행 번호를 재부여한다.
+    heights = sorted(max(1.0, line["bbox"][3] - line["bbox"][1]) for line in items)
+    row_height = heights[len(heights) // 2]
+    column = 0
+    previous_y = None
+    row_ids: dict[tuple[int, int], int] = {}
+    next_row = 0
+    out = []
+    for line in ordered:
+        box = line["bbox"]
+        center_y = (box[1] + box[3]) / 2
+        if previous_y is not None and center_y < previous_y - row_height:
+            column += 1
+        previous_y = center_y
+        key = (column, line.get("row", line["_ocr_index"]))
+        if key not in row_ids:
+            row_ids[key] = next_row
+            next_row += 1
+        out.append({k: v for k, v in line.items() if k not in ("bbox", "_ocr_index")} | {"row": row_ids[key]})
+    return out

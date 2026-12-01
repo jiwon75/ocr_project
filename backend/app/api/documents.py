@@ -39,6 +39,8 @@ from app.pipeline import runner
 from app.pipeline.engines import LANGUAGES
 from app.pipeline import export
 from app.pipeline.merge import load_results, merge_document, render_block
+from app.pipeline.processors.common import join_lines
+from app.pipeline.processors.image import _sort_image_reading_order
 from app.pipeline.status import read_status, update_status
 from app.pipeline.storage import DocStorage, is_valid_block_id, is_valid_doc_id, read_json
 from app.pipeline.structure import find_block, load_structure, set_block_status
@@ -314,8 +316,16 @@ def get_structure(request: Request, doc_id: str):
 def _block_view(request: Request, doc_id: str, storage: DocStorage, block: dict, result: dict | None) -> dict:
     """화면에 필요한 블록 정보: 구조 + 결과 + 이미지 주소 + 최종 결과에 들어갈 글자(rendered)."""
     image = storage.block_image(block["block_id"])
+    # HWP/HWPX 는 페이지 이미지 대신 파싱한 원문을 보관한다. 왼쪽 원문 미리보기에서 사용한다.
+    original = read_json(storage.block_source(block["block_id"])) if block.get("source") == "hwp" else None
+    # 기존에 저장된 한글 그림 OCR 결과도 새 정렬 규칙을 화면에 적용한다 (재 OCR 불필요).
+    if block.get("source") == "hwp" and block.get("type") == "image" and result and result.get("lines"):
+        lines = _sort_image_reading_order(result["lines"])
+        if lines is not result["lines"]:
+            result = {**result, "lines": lines, "ocr_text": join_lines(lines)}
     return {
         **block,
+        "original": original,
         "result": result,
         "rendered": render_block(block, result, "txt"),
         "image_url": str(request.url_for("get_block_image", doc_id=doc_id, block_id=block["block_id"])) if image.exists() else None,

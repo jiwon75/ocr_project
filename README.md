@@ -17,7 +17,7 @@
 |---|---|---|---|
 | 1 | `block_id`·`order` 는 1단계에서만 정하고 절대 바꾸지 않는다. 실패 블록도 그 자리에 남긴다 | `pipeline/layout.py` (유일하게 번호를 만드는 곳), `pipeline/structure.py` (status 만 바꿀 수 있게 막음) | `tests/test_rules.py` |
 | 2 | 잘못된 글자는 고치지 않고 `[추출 실패: p1-b003]` 로 표시. 원본·confidence 보존, 사용자 수정은 `edited_text` 에 따로 | `processors/common.py` `judge_text`, `merge.py` | `tests/test_rules.py` |
-| 3 | 위치를 모르면 `"bbox": null` (HWP 등). 프론트는 상자를 그리지 않고, 페이지 그림이 없는 문서는 블록을 문서 모양으로 펼쳐 보여 줌 | `layout.py` `_hwp_structure`, `PageViewer.jsx`, `DocumentView.jsx` | `tests/test_rules.py` |
+| 3 | 위치를 모르면 `"bbox": null` (HWP 등). 프론트는 상자를 그리지 않고, HWP 는 원문 미리보기로 보여 줌 | `layout.py` `_hwp_structure`, `PageViewer.jsx` | `tests/test_rules.py` |
 | 4 | 설정은 `.env` 에. `.env` 는 git 에 올리지 않고 `.env.example` 만 올림 | `app/config.py`, `src/config.js` | `tests/test_rules.py` (`.env.example` 항목 = Settings 항목인지까지 검사) |
 
 ---
@@ -69,8 +69,8 @@
 
 HWPX(zip 안의 XML)는 문단·제목 스타일·표(병합 셀)·머리말·그림을 읽습니다.
 HWP(바이너리)는 문단·표(병합 셀)·머리말·그림을 읽습니다. 그림은 그림 목록(DocInfo)의 번호로 그림 파일(`BinData/BIN0001.jpg`)을 찾아 꺼내며, wmf 같은 벡터 그림은 자리표시자만 남깁니다.
-두 형식 모두 **표 칸 안에 넣은 그림**(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼냅니다. 칸 글자 없이 그림만 담던 표(그림 틀)는 빈 표 대신 그림만 남깁니다. 그림 속 글자는 PDF 그림처럼 OCR 로 읽고(세로 칸이 여러 개인 인포그래픽·도식은 칸 단위 순서로: 가장 넓은 빈 틈부터 하나씩 나누는 XY-cut, `common.column_order`. 그래프로 분류된 그림은 값·눈금이 한 줄에 나란히 읽히도록 예전 줄 순서), 레이아웃 모델을 거치지 않아 그래프 → 표 변환은 하지 않습니다. 배포용·암호 문서는 안내 문장과 함께 실패 처리합니다.
-결과 화면 왼쪽에는 페이지 그림 대신 **꺼낸 블록을 문서 모양으로 펼쳐** 보여 줍니다 (`DocumentView.jsx`: 문단·표(병합 칸)·그림 순서대로, 누르면 오른쪽 블록으로 이동). 원본의 글꼴·쪽 나눔과는 다르지만 오른쪽 결과와 항상 정확히 맞습니다. (LibreOffice 로 PDF 를 만들어 보여 주는 방법도 실험했으나, Java·HWP 확장·한글 글꼴 설정까지 PC 마다 필요하고 그래도 원본과 모양이 달라 쓰지 않았습니다)
+두 형식 모두 **표 칸 안에 넣은 그림**(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼냅니다. 칸 글자 없이 그림만 담던 표(그림 틀)는 빈 표 대신 그림만 남깁니다. 그림 속 글자는 PDF 그림처럼 OCR 로 읽고(여러 열이 있는 인포그래픽은 열 단위 순서로: `image._sort_image_reading_order`), 레이아웃 모델을 거치지 않아 그래프 → 표 변환은 하지 않습니다. 배포용·암호 문서는 안내 문장과 함께 실패 처리합니다.
+결과 화면 왼쪽에는 페이지 그림 대신 **한글 원문 미리보기**(파싱한 문단·표·그림을 순서대로)를 보여 줍니다 (`PageViewer.jsx` hwp-preview). (LibreOffice 로 PDF 를 만들어 보여 주는 방법도 실험했으나, Java·HWP 확장·한글 글꼴 설정까지 PC 마다 필요하고 그래도 원본과 모양이 달라 쓰지 않았습니다)
 
 ### 시간 제한(30초)을 "실제로 멈추는" 방법
 
@@ -146,7 +146,7 @@ frontend/
     api/client.js         backend 호출
     pages/DocumentPage.jsx  업로드 → 진행 → 결과 흐름 (/, /documents/:docId)
     pages/BoardPage.jsx     변환 결과 게시판: 검색·목록·페이지 번호·상세보기 (/board, /board/:docId)
-    components/           UploadPanel, BatchPanel(폴더 일괄 변환), ProgressPanel, ResultView, PageViewer, DocumentView(HWP 왼쪽 문서 보기), BlockItem
+    components/           UploadPanel, BatchPanel(폴더 일괄 변환), ProgressPanel, ResultView, PageViewer, BlockItem
 ```
 
 ---
