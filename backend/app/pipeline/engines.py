@@ -205,6 +205,15 @@ class PaddleEngines:
             if len(np.unique(src, axis=0)) != 4:
                 return page_rgb, False
             tl, tr, br, bl = src
+            # 네 변이 모두 가로·세로 축과 거의 나란하면 이미 반듯한 사각형이다 (화면 캡처 속 창·카드 테두리 등).
+            # 펼 원근이 없으니 보정하면 그 사각형 안쪽만 잘려 바깥 글자가 사라진다
+            # (실제 사례: 브라우저 캡처에서 앱 화면 테두리만 남기고 탭·주소창 글자가 잘렸다)
+            def _off_axis(a, b):
+                deg = abs(np.degrees(np.arctan2(b[1] - a[1], b[0] - a[0]))) % 90
+                return min(deg, 90 - deg)
+
+            if max(_off_axis(tl, tr), _off_axis(tr, br), _off_axis(br, bl), _off_axis(bl, tl)) < 2.0:
+                return page_rgb, False
             out_w = int(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl)))
             out_h = int(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr)))
             aspect = out_w / max(out_h, 1)
@@ -239,14 +248,21 @@ class PaddleEngines:
         받는 값: 블록 crop 이미지
         돌려주는 값: 글자 줄 위치 목록 [[x1, y1, x2, y2], ...] (crop 기준 좌표)
         """
-        res = self.det_model.predict(self._bgr(crop_rgb), batch_size=1)
-        polys = res[0].json["res"]["dt_polys"] if res else []
         boxes = []
-        for poly in polys:
+        for poly in self.detect_text_polys(crop_rgb):
             p = np.asarray(poly, dtype=float)
             # 검출 결과는 기울어진 사각형(점 4개)이다. 문서는 대부분 수평이므로 감싸는 직사각형으로 바꿔 쓴다
             boxes.append([float(p[:, 0].min()), float(p[:, 1].min()), float(p[:, 0].max()), float(p[:, 1].max())])
         return boxes
+
+    def detect_text_polys(self, crop_rgb: np.ndarray) -> list[list[list[float]]]:
+        """
+        받는 값: 블록 crop 이미지
+        돌려주는 값: 글자 줄마다 기울어진 사각형의 꼭짓점 4개 [[x, y] × 4] (왼쪽 위부터 시계 방향, crop 기준 좌표)
+        """
+        res = self.det_model.predict(self._bgr(crop_rgb), batch_size=1)
+        polys = res[0].json["res"]["dt_polys"] if res else []
+        return [[[float(x), float(y)] for x, y in poly] for poly in polys]
 
     def recognize(self, line_images: list[np.ndarray], language: str) -> list[dict]:
         """

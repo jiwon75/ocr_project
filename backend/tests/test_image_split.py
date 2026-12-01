@@ -95,3 +95,155 @@ def test_stray_stroke_after_hangul_is_removed():
         assert clean_stray_strokes(text) == text
     line = clean_line({"text": "피I. 잉크.우유", "confidence": 0.71})
     assert line["text"] == "피. 잉크.우유" and line["ocr_raw_text"] == "피I. 잉크.우유"
+
+
+def _tilted_poly(cx, cy, deg, length=200, thick=20, start=0):
+    """가운데 (cx, cy), 기울기 deg 인 글자 줄 꼭짓점 4개. start: 검출 모델이 몇 번째 꼭짓점부터 주는지"""
+    import numpy as np
+
+    t = np.radians(deg)
+    d, n = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+    c = np.array([cx, cy], float)
+    p = np.array([c - d * length / 2 - n * thick / 2, c + d * length / 2 - n * thick / 2,
+                  c + d * length / 2 + n * thick / 2, c - d * length / 2 + n * thick / 2])
+    return np.roll(p, -start, axis=0)
+
+
+def test_tilted_lines_are_leveled():
+    """태블릿 화면을 비스듬히 찍은 사진: 약 60° 기운 줄을 직사각형으로 자르면 옆 줄이 섞여 거의 못 읽었다. 기운 줄은 펴서 자른다."""
+    import numpy as np
+
+    from app.pipeline.processors.common import _page_angle, _tilted_line_image
+
+    crop = np.zeros((800, 800, 3), np.uint8)
+    leveled = _tilted_line_image(crop, _tilted_poly(400, 400, 60))
+    assert leveled is not None and leveled.shape[1] > 4 * leveled.shape[0]  # 가로로 긴 줄 이미지로 펴졌다
+    assert _tilted_line_image(crop, _tilted_poly(400, 400, 0.5)) is None  # 거의 수평이면 예전처럼 직사각형으로 자른다
+
+    # 칩 버튼 "전체": 상자가 글자 방향보다 옆으로 더 넓고, 꼭짓점도 다른 변부터 온다 → 사진 기울기(60°) 기준으로 펴야 한다
+    polys = [_tilted_poly(400, 200 + 100 * k, 60) for k in range(3)]
+    ref = _page_angle(polys)
+    assert abs(ref - 60) < 1
+    chip = _tilted_poly(400, 600, 60, length=80, thick=110, start=1)
+    out = _tilted_line_image(crop, chip, ref)
+    assert out.shape[:2] == (110, 80)  # 글자 방향(80)이 가로로 왔다. 긴 변 기준이면 (80, 110) 으로 누웠다
+    assert _page_angle([_tilted_poly(400, 300, 0), _tilted_poly(400, 500, 1)]) is None  # 수평 문서
+
+
+def test_tilted_lines_reading_order():
+    """기울어진 사진은 수평으로 돌린 좌표로 읽기 순서를 정하고, 원근으로 기울기가 조금 다른 윗줄·아랫줄이 한 행으로 섞이지 않는다."""
+    import numpy as np
+
+    from app.pipeline.processors.common import _level_sort_box, sort_lines
+
+    center = np.array([400.0, 400.0])
+    n = np.array([-np.sin(np.radians(60)), np.cos(np.radians(60))])
+    d = np.array([np.cos(np.radians(60)), np.sin(np.radians(60))])
+    # 윗줄 조각 2개는 63°(원근), 아랫줄 조각 2개는 60°. 윗줄 오른쪽 조각은 아랫줄 쪽으로 처져 있다
+    specs = [("top-left", -40, -150, 63), ("top-right", -30, 120, 63), ("bottom-left", 50, -150, 60), ("bottom-right", 50, 120, 60)]
+    lines = []
+    for name, off_n, off_d, deg in specs:
+        c = center + n * off_n + d * off_d
+        p = _tilted_poly(*c, deg, length=200, thick=40)
+        lines.append({"text": name, "box": [p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()],
+                      "sort_box": _level_sort_box(p, 60.0, center)})
+    out = sort_lines(list(reversed(lines)))
+    assert [l["text"] for l in out] == ["top-left", "top-right", "bottom-left", "bottom-right"]
+    assert [l["row"] for l in out] == [0, 0, 1, 1]
+
+
+def test_tilted_close_lines_keep_their_order():
+    """비스듬한 사진: 상자가 두껍게 잡혀 촘촘한 두 줄("재생 중인 트랙 출처" / 바로 아랫줄 "playlist …")이 한 행으로 묶여 순서가 뒤바뀌었다.
+    반대로 같은 줄의 작은 조각("-")에 끌려 한 줄("Gold - Airport Song")이 둘로 쪼개져서도 안 된다."""
+    from app.pipeline.processors.common import sort_lines
+
+    def l(text, x1, y1, x2, y2):
+        return {"text": text, "box": [x1, y1, x2, y2], "sort_box": [x1, y1, x2, y2]}
+
+    lines = [l("playlist 노을에", 558, 931, 2162, 1044), l("재생 중인 트랙 출처", 572, 882, 1061, 983),
+             l("Gold", 953, 2535, 1121, 2613), l("-", 1113, 2569, 1166, 2603), l("Airport Song", 1124, 2546, 1553, 2666),
+             l("조회수", 1079, 2623, 1280, 2718)]
+    out = sort_lines(lines)
+    assert [(x["text"], x["row"]) for x in out] == [
+        ("재생 중인 트랙 출처", 0), ("playlist 노을에", 1), ("Gold", 2), ("-", 2), ("Airport Song", 2), ("조회수", 3)]
+
+
+def test_long_slightly_tilted_line_is_leveled():
+    """페이지를 돌려 편 뒤에도 원근 때문에 3° 정도 남은 긴 줄("playlist 노을에 …")은 직사각형으로 자르면 윗줄이 섞여 버려졌다.
+    짧은 낱말이나 반듯한 줄은 예전처럼 직사각형으로 자른다."""
+    from app.pipeline.processors.common import _drifts
+
+    assert _drifts(_tilted_poly(1000, 500, 3, length=1700, thick=110))  # 긴 줄: 끝이 89px 벗어남 → 편다
+    assert not _drifts(_tilted_poly(1000, 500, 3, length=150, thick=110))  # 짧은 낱말: 8px → 그대로
+    assert not _drifts(_tilted_poly(1000, 500, 0.5, length=1700, thick=110))  # 1° 미만은 그대로
+    assert not _drifts(_tilted_poly(1000, 500, 0, length=30, thick=50))  # 세로로 긴 짧은 칸(표의 "10")
+
+
+def test_perspective_skips_already_square_box():
+    """화면 캡처 속 반듯한 창 테두리를 문서로 보고 원근 보정하면 테두리 안쪽만 남아 바깥 글자(탭·주소창)가 잘렸다."""
+    import cv2
+    import numpy as np
+
+    from app.pipeline.engines import PaddleEngines
+
+    page = np.full((660, 1200, 3), 255, np.uint8)
+    cv2.rectangle(page, (130, 120), (1070, 590), (90, 90, 90), 2)
+    out, changed = PaddleEngines._correct_perspective(page)
+    assert not changed and out is page
+    # 비스듬히 찍힌 사각형은 그대로 편다
+    tilted = np.full((660, 1200, 3), 255, np.uint8)
+    cv2.polylines(tilted, [np.array([[200, 120], [1050, 160], [1000, 600], [150, 560]], np.int32)], True, (90, 90, 90), 3)
+    _, changed = PaddleEngines._correct_perspective(tilted)
+    assert changed
+
+
+def test_photo_noise_dropped_from_swept_text_block():
+    """나이키 PDF 1쪽: 사진 위 제목 "Styling Her / CONSIDERING FIT" 블록에 사진 무늬가 한 글자 조각 20여 개로 섞여 신뢰도 0.69 → 추출 실패.
+    글자 없는 조각과 '짧고 신뢰도 낮은' 조각만 뺀다. 신뢰도 높은 한 글자("S"), 숫자 두 글자("01"), 흐린 긴 줄은 남긴다."""
+    from app.pipeline.processors.text import _is_photo_noise
+
+    def noise(text, conf):
+        return _is_photo_noise({"text": text, "confidence": conf}, 2, 0.8)
+
+    assert noise("-", 0.97) and noise(">", 0.37) and noise("A", 0.27) and noise("4", 0.74) and noise("", 0.0)
+    assert not noise("S", 0.91)  # 큰 장식 글자 "S" 는 신뢰도가 높다
+    assert not noise("01", 0.99)
+    assert not noise("흐릿한 진짜 문장", 0.5)  # 긴 줄은 낮아도 남겨서 "추출 실패"로 보이게 한다
+
+
+def test_split_word_is_reread_as_one():
+    """나이키 PDF 1쪽 "Styling Her": 로고가 "ty" 를 덮어 "S" 와 "ling" 으로 쪼개졌다. 합친 영역을 다시 읽어 더 길고 확실하면 바꾼다."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from app.pipeline.processors.text import rejoin_split_words
+
+    class Engines:
+        def __init__(self, text, conf):
+            self.text, self.conf, self.calls = text, conf, 0
+
+        def recognize(self, images, language):
+            self.calls += 1
+            return [{"text": self.text, "confidence": self.conf, "lang": "en", "candidates": None}]
+
+    settings = SimpleNamespace(OCR_CONFIDENCE_THRESHOLD=0.8, CROP_PADDING_PX=12)
+    crop = np.zeros((400, 1300, 3), np.uint8)
+    lines = [{"text": "S", "confidence": 0.91, "box": [34, 50, 276, 301], "row": 0},
+             {"text": "ling", "confidence": 0.96, "box": [341, 28, 799, 351], "row": 0},
+             {"text": "Her", "confidence": 0.99, "box": [761, 77, 1157, 294], "row": 0}]
+
+    ctx = SimpleNamespace(settings=settings, engines=Engines("Styling", 0.99), language="auto")
+    out = rejoin_split_words(ctx, crop, lines)
+    assert [l["text"] for l in out] == ["Styling", "Her"] and out[0]["reread"] == "split_word"
+
+    # 다시 읽은 결과가 불확실하거나 더 짧으면 그대로 둔다
+    for text, conf in (("Styling", 0.5), ("S", 0.99)):
+        ctx = SimpleNamespace(settings=settings, engines=Engines(text, conf), language="auto")
+        assert [l["text"] for l in rejoin_split_words(ctx, crop, lines)] == ["S", "ling", "Her"]
+    # 둘 다 긴 낱말이거나 멀리 떨어진 조각은 다시 읽지 않는다
+    far = [{**lines[0], "box": [34, 50, 276, 301]}, {**lines[1], "box": [600, 28, 1058, 351]}]
+    ctx = SimpleNamespace(settings=settings, engines=Engines("x", 1.0), language="auto")
+    rejoin_split_words(ctx, crop, far + [])
+    rejoin_split_words(ctx, crop, lines[1:])
+    assert ctx.engines.calls == 0
