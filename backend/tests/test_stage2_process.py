@@ -554,3 +554,22 @@ def test_entity_boxes_in_cell_become_sub_tables():
     assert cells[0]["sub_tables"][0]["rows"] == [["주문번호"], ["주문금액\n주문최소금액"]]
     assert cells[1]["sub_tables"][0]["rows"] == [["주문\n□ # 주문번호\n□ ○ 주문금액\n□ ○ 주문최소금액"]]
     assert cells[1]["sub_tables"][0]["text"].startswith("주문\n")  # 칸 설명 글은 상자에 넣지 않는다
+
+
+def test_image_text_reads_column_by_column():
+    """
+    실제 사례(보도자료 인포그래픽): 세로 칸이 여러 개인 그림에서 같은 높이의 칸 글자가 한 줄로 섞였다.
+    가장 넓은 빈 틈 하나씩 나눠 제목 → 왼쪽 칸 1·2·3 → 오른쪽 칸 1·2·3 순서로 읽는다. 띄어 쓴 제목은 한 줄로 남는다.
+    """
+    from app.pipeline.processors.common import join_lines
+    from app.pipeline.processors.image import _sort_image_reading_order
+
+    def line(text, x1, y1, x2, y2):
+        return {"text": text, "box": [x1, y1, x2, y2], "confidence": 0.99}
+
+    lines = [line("오른쪽 1", 400, 100, 600, 120), line("왼쪽 1", 0, 100, 200, 120),
+             line("오른쪽 2", 400, 150, 600, 170), line("왼쪽 2", 0, 150, 200, 170),
+             line("오른쪽 3", 400, 200, 600, 220), line("왼쪽 3", 0, 200, 200, 220),
+             line("그림 제목", 100, 20, 300, 40), line("전체", 320, 20, 500, 40)]
+    assert join_lines(_sort_image_reading_order(lines)).split("\n") == [
+        "그림 제목 전체", "왼쪽 1", "왼쪽 2", "왼쪽 3", "오른쪽 1", "오른쪽 2", "오른쪽 3"]
