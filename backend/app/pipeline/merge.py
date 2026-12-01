@@ -11,6 +11,8 @@ structure.json 의 order 순서대로 블록 결과를 이어 붙여 최종 결�
 - [규칙 1] 순서는 오직 structure 의 order 로 정한다. 결과 파일이 만들어진 순서(처리 순서·retry 순서)는 보지 않는다.
 - [규칙 2] 실패한 블록은 내용을 짐작해 채우지 않고 [추출 실패: p1-b003] 로 표시한다. 블록을 빼먹지도 않는다.
 """
+import re
+
 from app import db
 from app.pipeline.storage import DocStorage, read_json
 
@@ -214,13 +216,40 @@ def merge_document(structure: dict, results: dict[str, dict], fmt: str = "txt", 
     return "\n\n".join(parts).strip() + "\n"
 
 
+# 화면에 보이지 않는 제어 문자 (줄바꿈 \n·탭 \t·\r 은 뺀다 — 줄과 표 칸 구분에 쓴다)
+_CONTROL_RUN_RE = re.compile(r"[ ]*[\x00-\x08\x0b\x0c\x0e-\x1f\x7f](?:[ ]*[\x00-\x08\x0b\x0c\x0e-\x1f\x7f])*[ ]*")
+
+
+def strip_control_chars(text: str) -> str:
+    """
+    제어 문자(\x01 등)를 띄어쓰기 하나로 바꾼다. 앞뒤 공백과 이어진 제어 문자도 함께 공백 하나로 합치고,
+    그 때문에 줄 맨 앞·맨 뒤에 남은 공백은 지운다.
+    (실제 사례: 한글(HWP)에서 만든 PDF 는 띄어쓰기 자리에 \x01 이 들어 있어 "AI⊠ Index⊠ 2025의⊠" 처럼 네모로 보였다)
+    """
+    if not _CONTROL_RUN_RE.search(text):
+        return text
+    return "\n".join(_CONTROL_RUN_RE.sub(" ", line).strip(" ") if _CONTROL_RUN_RE.search(line) else line
+                     for line in text.split("\n"))
+
+
+def clean_result(value):
+    """블록 결과(dict·list 안의 모든 글자)에서 제어 문자를 띄어쓰기로 바꾼다. 이미 처리된 예전 결과도 화면·결과 파일에서 깨끗하게 보이게"""
+    if isinstance(value, str):
+        return strip_control_chars(value)
+    if isinstance(value, dict):
+        return {k: clean_result(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean_result(v) for v in value]
+    return value
+
+
 def load_results(storage: DocStorage, structure: dict) -> dict[str, dict]:
     """structure 의 모든 블록 결과 JSON 을 읽어 {block_id: 결과} 로 돌려준다. 없는 결과는 빠진다(→ 실패 표시됨)."""
     results = {}
     for block in structure["blocks"]:
         r = read_json(storage.block_result(block["block_id"]))
         if r is not None:
-            results[block["block_id"]] = r
+            results[block["block_id"]] = clean_result(r)
     return results
 
 

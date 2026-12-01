@@ -38,7 +38,7 @@ from app.models.schemas import DeleteDocumentsRequest, EditRequest, StatusRespon
 from app.pipeline import runner
 from app.pipeline.engines import LANGUAGES
 from app.pipeline import export
-from app.pipeline.merge import load_results, merge_document, render_block
+from app.pipeline.merge import clean_result, load_results, merge_document, render_block
 from app.pipeline.processors.common import join_lines
 from app.pipeline.processors.image import _sort_image_reading_order
 from app.pipeline.status import read_status, update_status
@@ -357,7 +357,7 @@ def _get_block(request: Request, doc_id: str, block_id: str):
 @router.get("/{doc_id}/blocks/{block_id}")
 def get_block(request: Request, doc_id: str, block_id: str):
     storage, _, block = _get_block(request, doc_id, block_id)
-    return _block_view(request, doc_id, storage, block, read_json(storage.block_result(block_id)))
+    return _block_view(request, doc_id, storage, block, clean_result(read_json(storage.block_result(block_id))))
 
 
 @router.get("/{doc_id}/blocks/{block_id}/image", name="get_block_image")

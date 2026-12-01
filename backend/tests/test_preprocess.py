@@ -356,3 +356,30 @@ def test_hwp_picture_only_table_becomes_picture():
     ])
     blocks = parse_hwp_records(data, {1: (_JPG, "jpg")})
     assert [b["type"] for b in blocks] == ["image"]
+
+
+def test_text_layer_control_chars_are_spaces(tmp_path):
+    """한글(HWP)에서 만든 PDF 는 띄어쓰기 자리에 \\x01 이 들어 있어 화면에 "AI⊠ Index⊠" 처럼 네모로 보였다. 공백으로 보고 버린다."""
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((50, 100), "\x01 \x01 AI\x01 Index\x01 2025의\x01 주요", fontsize=14, fontname="korea")  # 실제 PDF 모양
+    path = tmp_path / "ctrl.pdf"
+    doc.save(path)
+    lines = pdf_words_in_bbox(path, 1, [0, 0, page.rect.width, page.rect.height], 1.0)
+    text = " ".join(l["text"] for l in lines)
+    assert "\x01" not in text
+    assert text.split() == ["AI", "Index", "2025의", "주요"]
+
+
+def test_control_chars_cleaned_from_saved_results():
+    """이미 처리된 예전 결과에 남은 \\x01 도 화면·결과 파일에서는 띄어쓰기로 보인다 (merge.load_results 에서 정리)."""
+    from app.pipeline.merge import clean_result, strip_control_chars
+
+    assert strip_control_chars("AI\x01 Index\x01 2025의\x01 주요") == "AI Index 2025의 주요"
+    assert strip_control_chars("\x01 \x01 \x01 AI\x01 Index") == "AI Index"
+    assert strip_control_chars("Index\x012025") == "Index 2025"
+    assert strip_control_chars("칸1\t칸2\n둘째  줄") == "칸1\t칸2\n둘째  줄"  # 탭·줄바꿈·원래 공백은 그대로
+    r = clean_result({"text": "A\x01 B", "lines": [{"text": "\x01 C"}], "confidence": None})
+    assert r == {"text": "A B", "lines": [{"text": "C"}], "confidence": None}
