@@ -195,8 +195,10 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         status="done",
         chart_table=chart,
         image_path=str(image_path.name) if image_path.exists() else None,
-        # 그림 속 글자는 칸(단) 단위 순서로 (인포그래픽의 세로 칸이 줄마다 섞이지 않게). 저장하는 lines 는 원래 순서 그대로
-        ocr_text=join_lines(column_order(lines)),
+        # 그림 속 글자는 칸(단) 단위 순서로 (인포그래픽·도식의 칸이나 상자가 줄마다 섞이지 않게).
+        # 그래프는 예전 줄 순서: 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스럽고, 칸으로 자르면 값과 눈금이 뒤섞였다
+        # (저장된 그림 40개 비교: 도식·ERD·2×2 상자는 좋아지고, 막대·꺾은선 그래프는 나빠짐). 저장하는 lines 는 원래 순서 그대로
+        ocr_text=join_lines(lines if is_chart else column_order(lines)),
         ocr_confidence=aggregate_confidence(lines, ctx.settings.OCR_CONFIDENCE_AGG),
         lines=lines,
         ocr_dropped_lines=dropped,
