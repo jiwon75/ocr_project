@@ -174,6 +174,10 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     if crop is not None:
         try:
             lines = ocr_lines(ctx, crop)
+            # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
+            # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다)
+            if block.get("label") != "chart":
+                lines = _sort_image_reading_order(lines)
         except Exception as e:  # 그림 속 글자는 덤이므로, OCR 이 실패해도 이미지 저장 자체는 성공으로 둔다
             ocr_error = f"{type(e).__name__}: {e}"
 
@@ -203,3 +207,97 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         processed_at=now(),
     )
     return result
+
+def _widest_gap(spans: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """구간들(줄 상자의 가로 또는 세로 범위) 사이에서 아무 줄도 걸치지 않은 가장 넓은 빈 틈."""
+    spans = sorted(spans)
+    best, end = None, spans[0][1]
+    for a, b in spans[1:]:
+        if a - end > 0 and (best is None or a - end > best[1] - best[0]):
+            best = (end, a)
+        end = max(end, b)
+    return best
+
+
+def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
+    """
+    인포그래픽처럼 여러 열이 있는 그림은 행 단위가 아니라 열 단위로 읽는다 (XY-cut).
+    가장 넓은 빈 틈 "하나"로 위/아래 또는 왼쪽/오른쪽으로 나누고, 나눈 쪽마다 다시 같은 방법으로 나눈다.
+    더 나눌 틈이 없거나 한 줄뿐이면 sort_lines (위→아래, 왼→오른쪽).
+
+    실제 사례(보도자료 인포그래픽 "2020 적극행정 주요사례", 세로 3칸 × 카드 4개):
+    레이아웃용 sort_reading_order 는 한 방향의 틈을 한꺼번에 다 잘라서, 제목 아래를 자를 때 카드 사이 가로 틈까지
+    잘려 세 칸의 같은 높이 줄이 섞였다. 가장 넓은 틈 하나씩만 자르면 칸 사이 틈(55~60px)이 카드 사이 틈보다 넓어서
+    K-방역 1→4, 국민 안전·편의 1→4, 민생경제 1→4 순서가 된다.
+    좌우 틈은 줄 두께의 1.5배 이상만 칸 사이로 본다 (띄어 쓴 낱말 사이 틈에서 자르지 않게).
+    돌려주는 줄에는 행 번호("row")를 다시 매긴다 (같은 행 조각만 join_lines 에서 공백으로 이어지게).
+    """
+    if len(lines) < 6:
+        return lines
+
+    def box(line):
+        return line.get("sort_box") or line["box"]
+
+    heights = sorted(max(1.0, box(l)[3] - box(l)[1]) for l in lines)
+    lh = heights[len(heights) // 2]
+
+    def cut(group: list[dict]) -> list[list[dict]]:
+        ordered = sort_lines(group)
+        if len({l["row"] for l in ordered}) <= 1:
+            return [ordered]  # 한 줄뿐이면 좌우로 나누지 않는다
+        yg = _widest_gap([(box(l)[1], box(l)[3]) for l in group])
+        xg = _widest_gap([(box(l)[0], box(l)[2]) for l in group])
+        yw = yg[1] - yg[0] if yg and yg[1] - yg[0] >= 0.5 * lh else 0  # 위아래 문단 사이
+        xw = xg[1] - xg[0] if xg and xg[1] - xg[0] >= 1.5 * lh else 0  # 좌우 칸 사이
+        if not yw and not xw:
+            return [ordered]
+        mid, axis = ((yg[0] + yg[1]) / 2, 1) if yw >= xw else ((xg[0] + xg[1]) / 2, 0)
+        first = [l for l in group if (box(l)[axis] + box(l)[axis + 2]) / 2 < mid]
+        rest = [l for l in group if (box(l)[axis] + box(l)[axis + 2]) / 2 >= mid]
+        return cut(first) + cut(rest)
+
+    out: list[dict] = []
+    for leaf in cut(lines):
+        base = 1 + max((l["row"] for l in out), default=-1)
+        out += [{**l, "row": base + l["row"]} for l in leaf]
+    return out
+
+
+def split_image_regions(lines: list[dict], width: int, height: int, max_lines: int) -> list[list[float]]:
+    """
+    AI OCR 전처리: 글자가 많은 그림을 칸·카드 조각으로 나눈다. 돌려주는 값: 읽기 순서대로 조각 영역 [x0, y0, x1, y1].
+    _sort_image_reading_order 와 같은 방법(가장 넓은 빈 틈 하나씩)으로 자르되, 조각의 줄 수가 max_lines 이하가 되면 멈춘다.
+    조각 경계는 틈의 가운데라서, PaddleOCR 이 못 읽은 글자도 그 조각 안에 들어가 AI 가 읽을 기회가 생긴다.
+    나눌 필요가 없거나(줄 수가 적거나 틈이 없으면) 그림 전체 하나를 돌려준다.
+
+    [왜] 비전 모델은 그림 전체를 정해진 크기로 줄여 보므로, 글자가 빽빽한 인포그래픽(줄 81개)을 통째로 보내면
+    작은 글씨가 뭉개지고 긴 답을 쓰다 중간을 빼먹었다 (실제 사례: 보도자료 "2020 적극행정 주요사례").
+    조각마다 보내면 글씨가 크게 보이고 답이 짧아진다.
+    """
+    whole = [[0.0, 0.0, float(width), float(height)]]
+    if len(lines) <= max_lines:
+        return whole
+    heights = sorted(max(1.0, l["box"][3] - l["box"][1]) for l in lines)
+    lh = heights[len(heights) // 2]
+
+    def cut(rect: list[float], group: list[dict]) -> list[list[float]]:
+        if len(group) <= max_lines:
+            return [rect]
+        yg = _widest_gap([(l["box"][1], l["box"][3]) for l in group])
+        xg = _widest_gap([(l["box"][0], l["box"][2]) for l in group])
+        yw = yg[1] - yg[0] if yg and yg[1] - yg[0] >= 0.5 * lh else 0
+        xw = xg[1] - xg[0] if xg and xg[1] - xg[0] >= 1.5 * lh else 0
+        if not yw and not xw:
+            return [rect]
+        mid, axis = ((yg[0] + yg[1]) / 2, 1) if yw >= xw else ((xg[0] + xg[1]) / 2, 0)
+        first = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 < mid]
+        rest = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 >= mid]
+        a, b = list(rect), list(rect)
+        a[axis + 2], b[axis] = mid, mid
+        return cut(a, first) + cut(b, rest)
+
+    regions = cut(whole[0], lines)
+    # 경계에 걸친 글자가 잘리지 않게 조각을 줄 두께의 절반만큼 넓혀 조금씩 겹치게 한다
+    pad = 0.5 * lh
+    return [[max(0.0, r[0] - pad), max(0.0, r[1] - pad), min(float(width), r[2] + pad), min(float(height), r[3] + pad)]
+            for r in regions]

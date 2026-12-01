@@ -5,6 +5,7 @@
 - [규칙 2] 수락한 제안은 edited_text(블록/표 칸)에만 저장되고 원본은 그대로
 - Ollama 가 꺼져 있어도 API 가 안내 문장만 돌려주고 다른 기능은 그대로
 """
+import io
 import json
 import time
 
@@ -318,3 +319,65 @@ def test_chat_image_sends_shrunk_image_and_bigger_context(settings, monkeypatch)
     ollama.chat_image(settings.model_copy(update={"AI_OCR_MAX_IMAGE_SIDE": 1500, "AI_OCR_NUM_CTX": 8192}), "s", "u", buf.getvalue())
     img = Image.open(io.BytesIO(base64.b64decode(sent["messages"][1]["images"][0])))
     assert img.size == (1500, 1000) and sent["options"]["num_ctx"] == 8192
+
+
+# ---------------- AI OCR 전처리: 글자 많은 그림을 조각으로 나눠 읽기 ----------------
+
+
+def _infographic(tmp_path):
+    """세로 2칸 × 칸마다 줄 8개 + 위쪽 제목 줄. 줄 위치는 블록 그림 좌표."""
+    from PIL import Image as PILImage
+
+    path = tmp_path / "info.png"
+    PILImage.new("RGB", (600, 500), "white").save(path)
+    lines = [{"text": "제목", "box": [200, 10, 400, 30], "confidence": 0.99}]
+    for col, x in enumerate((20, 340)):
+        lines += [{"text": f"칸{col + 1}-{i}", "box": [x, 60 + i * 50, x + 240, 80 + i * 50], "confidence": 0.99}
+                  for i in range(8)]
+    return path, lines
+
+
+def test_split_image_regions_by_column(tmp_path):
+    from app.pipeline.processors.image import split_image_regions
+
+    path, lines = _infographic(tmp_path)
+    regions = split_image_regions(lines, 600, 500, max_lines=10)
+    assert len(regions) == 3  # 제목 띠, 왼쪽 칸, 오른쪽 칸 (읽기 순서)
+    assert regions[0][3] < 60 and regions[1][2] < regions[2][0] + 30  # 위→아래, 왼→오른쪽 (경계는 조금 겹침)
+    assert split_image_regions(lines[:5], 600, 500, max_lines=10) == [[0.0, 0.0, 600.0, 500.0]]  # 줄이 적으면 통째로
+
+
+def test_ai_ocr_reads_big_image_piece_by_piece(settings, tmp_path, monkeypatch):
+    """
+    실제 사례(보도자료 인포그래픽, 줄 81개): 그림 전체를 한 번에 보내면 작은 글씨가 뭉개지고 중간을 빼먹었다.
+    조각마다 읽고 우리가 자른 순서대로 이어 붙인다. 조각 이미지는 원본보다 작다.
+    """
+    from PIL import Image as PILImage
+
+    from app.assist import jobs
+
+    path, lines = _infographic(tmp_path)
+    sizes, calls = [], []
+
+    def fake_chat_image(s, system, user, image):
+        sizes.append(PILImage.open(io.BytesIO(image)).size)
+        calls.append(user)
+        return f"조각{len(calls)}"
+
+    monkeypatch.setattr(ollama, "chat_image", fake_chat_image)
+    settings.AI_OCR_SPLIT_MAX_LINES = 10
+    block = {"block_id": "p1-b001", "type": "image"}
+    assert jobs._recognize(settings, "읽어 주세요.", path, block, {"lines": lines}) == "조각1\n조각2\n조각3"
+    assert all(w < 600 or h < 500 for w, h in sizes) and "3조각 중 1번째" in calls[0]
+
+    # 끄거나, 표·글 블록이거나, 줄이 적으면 지금처럼 통째로 한 번
+    calls.clear()
+    settings.AI_OCR_SPLIT_IMAGES = False
+    assert jobs._recognize(settings, "읽어 주세요.", path, block, {"lines": lines}) == "조각1" and len(calls) == 1
+    settings.AI_OCR_SPLIT_IMAGES = True
+    calls.clear()
+    jobs._recognize(settings, "읽어 주세요.", path, {**block, "type": "table"}, {"lines": lines})
+    assert len(calls) == 1
+    calls.clear()
+    jobs._recognize(settings, "읽어 주세요.", path, {**block, "label": "chart"}, {"lines": lines})
+    assert len(calls) == 1  # 그래프는 자르면 눈금·값·이름이 흩어지므로 통째로

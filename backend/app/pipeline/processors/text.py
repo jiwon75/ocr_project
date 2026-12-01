@@ -12,6 +12,7 @@ import numpy as np
 
 from app.pipeline.processors.common import (
     ProcessContext,
+    clean_line,
     aggregate_confidence,
     base_result,
     crop_block,
@@ -156,6 +157,51 @@ def drop_lines_of_other_blocks(ctx: ProcessContext, block: dict, lines: list[dic
     return keep, dropped
 
 
+SPLIT_WORD_MAX_CHARS = 2  # 이 글자 수 이하인 조각이 옆 조각과 바짝 붙어 있으면 한 낱말이 쪼개진 것으로 의심한다
+SPLIT_WORD_MAX_GAP = 0.3  # 두 조각 사이 빈칸이 줄 높이의 이 비율보다 좁을 때만
+
+
+def rejoin_split_words(ctx: ProcessContext, crop: np.ndarray, lines: list[dict]) -> list[dict]:
+    """
+    같은 행에서 바짝 붙은 두 조각 중 하나가 한두 글자뿐이면, 두 조각을 합친 영역을 다시 읽는다.
+    다시 읽은 글자가 더 많고 신뢰도가 기준 이상일 때만 두 조각을 그 결과 하나로 바꾼다.
+    (실제 사례: 나이키 PDF 1쪽 표지 "Styling Her" — 로고(스우시)가 "ty" 위를 덮어 검출이 "S" 와 "ling" 으로 쪼갰다.
+     합친 영역을 읽으니 "Styling"(0.99))
+    """
+    threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
+    h, w = crop.shape[:2]
+    pad = ctx.settings.CROP_PADDING_PX // 2
+
+    def chars(l):
+        return len(_MEANINGFUL_TEXT_RE.findall(l.get("text") or ""))
+
+    out = list(lines)
+    i = 0
+    while i < len(out) - 1:
+        a, b = out[i], out[i + 1]
+        same_row = a.get("row") is not None and a.get("row") == b.get("row")
+        ha, hb = a["box"][3] - a["box"][1], b["box"][3] - b["box"][1]
+        gap = b["box"][0] - a["box"][2]
+        if (same_row and min(chars(a), chars(b)) >= 1 and min(chars(a), chars(b)) <= SPLIT_WORD_MAX_CHARS
+                and 0.6 <= ha / max(hb, 1) <= 1 / 0.6 and gap < SPLIT_WORD_MAX_GAP * min(ha, hb)):
+            x1, y1 = int(max(0, min(a["box"][0], b["box"][0]) - pad)), int(max(0, min(a["box"][1], b["box"][1]) - pad))
+            x2, y2 = int(min(w, max(a["box"][2], b["box"][2]) + pad)), int(min(h, max(a["box"][3], b["box"][3]) + pad))
+            rec = ctx.engines.recognize([crop[y1:y2, x1:x2]], ctx.language)[0]
+            merged = clean_line({**rec, "box": [x1, y1, x2, y2], "row": a.get("row"), "reread": "split_word"})
+            if chars(merged) > max(chars(a), chars(b)) and (merged.get("confidence") or 0) >= threshold:
+                out[i:i + 2] = [merged]
+                continue  # 합친 조각이 다음 조각과도 이어질 수 있다
+        i += 1
+    return out
+
+
+def _is_photo_noise(line: dict, min_chars: int, min_confidence: float) -> bool:
+    """사진 위에서 다시 찾은 글자 블록의 잡음 조각인지: 글자가 없거나, 짧으면서(min_chars 미만) 신뢰도도 낮은 조각"""
+    n = len(_MEANINGFUL_TEXT_RE.findall(line.get("text") or ""))
+    conf = line.get("confidence")
+    return n == 0 or (n < min_chars and conf is not None and conf < min_confidence)
+
+
 def process_text_block(ctx: ProcessContext, block: dict) -> dict:
     """
     받는 값: 처리 상자, structure 의 블록 하나
@@ -181,6 +227,14 @@ def process_text_block(ctx: ProcessContext, block: dict) -> dict:
                 lines = sort_lines(lines + missed)
             lines, dropped = drop_lines_of_other_blocks(ctx, block, lines, offset)
             dropped = [{**l, "drop_reason": "outside_block"} for l in dropped]
+            if block.get("label") == "full_page":
+                # 레이아웃이 블록을 하나도 못 찾아 페이지 전체를 읽은 경우(주로 화면 캡처)는 아이콘까지 글자로 읽힌다.
+                # (실제 사례: 브라우저 캡처에서 창 버튼·뒤로가기·확장 아이콘이 "√ 2 ×", "* React App × +", "← → C i" 로 나왔다)
+                # 그림 속 글자와 같은 길이 기준으로 한 글자 조각만 뺀다. 신뢰도 기준은 쓰지 않는다 — 흐린 글자는 "추출 실패"로 보여야 한다
+                from app.pipeline.processors.image import filter_noise_lines
+
+                lines, icons = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, 0)
+                dropped += [{**l, "drop_reason": "icon_fragment"} for l in icons]
             if block.get("label") == "uncovered_text":
                 # 레이아웃 모델이 아니라 우리가 페이지에서 다시 찾은 글자 블록은 반투명 워터마크("oiltop")만 잡힌 경우가 있다.
                 # 표와 같은 기준(획 진하기)으로 워터마크 줄을 뺀다. 다 빠지면 빈 블록 → 결과 파일에서 빠진다 (merge.py)
@@ -189,6 +243,15 @@ def process_text_block(ctx: ProcessContext, block: dict) -> dict:
                 faint = [l for l in lines if _ink_ratio(crop, l["box"]) < WATERMARK_INK_RATIO]
                 lines = [l for l in lines if l not in faint]
                 dropped += [{**l, "drop_reason": "faint_watermark"} for l in faint]
+                # 사진·영상 위에 얹힌 글자(표지 제목 등)는 레이아웃이 그림 블록을 따로 잡지 않아 이 블록에 사진까지 들어온다.
+                # 사진의 마네킹·조명이 "-", "I", "A", "2", ">" 같은 한 글자 조각으로 읽혀 블록 신뢰도를 끌어내렸다
+                # (실제 사례: 나이키 스타일링 PDF 1쪽 "Styling Her / CONSIDERING FIT" — 조각 20여 개 때문에 신뢰도 0.69 로 추출 실패)
+                # 글자(한글·영문·숫자)가 없는 조각, 그리고 글자 수가 IMAGE_OCR_MIN_CHARS 보다 적으면서 신뢰도도 낮은 조각만 뺀다.
+                # 긴 줄은 신뢰도가 낮아도 남긴다 — 흐린 진짜 글자는 숨기지 않고 "추출 실패"로 보여야 한다 [규칙 2]
+                noise = [l for l in lines if _is_photo_noise(l, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE)]
+                lines = [l for l in lines if l not in noise]
+                dropped += [{**l, "drop_reason": "photo_noise"} for l in noise]
+            lines = rejoin_split_words(ctx, crop, lines)
             if dropped:
                 result["dropped_lines"] = dropped  # [규칙 2] 버린 줄도 결과 JSON 에는 남긴다
         text = join_lines(lines)

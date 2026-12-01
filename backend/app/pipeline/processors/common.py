@@ -100,49 +100,160 @@ def crop_block(ctx: ProcessContext, block: dict) -> tuple[np.ndarray, tuple[floa
     return crop, (float(x1), float(y1))
 
 
+# 글자 줄이 이 각도(도)보다 기울어 있으면 기울기대로 잘라 수평으로 펴서 읽는다. 그보다 덜 기운 줄은 예전처럼 직사각형으로 자른다
+TILTED_LINE_MIN_DEG = 5.0
+
+
+def _line_angle(p: np.ndarray) -> float:
+    """글자 줄(꼭짓점 4개)의 긴 변 기울기(도, -90~90). 화면 좌표라 오른쪽 아래로 내려가면 +"""
+    a, b = (p[1] - p[0], p[2] - p[1])
+    edge = a if np.linalg.norm(a) >= np.linalg.norm(b) else b
+    deg = float(np.degrees(np.arctan2(edge[1], edge[0])))
+    return (deg + 90) % 180 - 90
+
+
+def _page_angle(polys: list[np.ndarray]) -> float | None:
+    """
+    사진 전체의 기울기 = 줄 기울기 중앙값. TILTED_LINE_MIN_DEG 보다 작으면(수평 문서) None.
+    짧은 낱말(칩 버튼의 "전체")은 검출 상자가 정사각형에 가까워 긴 변이 글자 방향과 어긋나기도 해서,
+    줄 하나의 방향 대신 이 값을 기준으로 글자 방향을 정한다. 긴 줄에 무게를 두려고 길이 상위 절반만 쓴다
+    """
+    if not polys:
+        return None
+    lengths = [max(np.linalg.norm(p[1] - p[0]), np.linalg.norm(p[2] - p[1])) for p in polys]
+    cut = float(np.median(lengths))
+    angles = [_line_angle(p) for p, n in zip(polys, lengths) if n >= cut]
+    angle = float(np.median(angles))
+    return angle if abs(angle) >= TILTED_LINE_MIN_DEG else None
+
+
+def _orient(p: np.ndarray, ref_deg: float | None) -> np.ndarray:
+    """
+    꼭짓점 순서를 돌려 p[0]→p[1] 이 글자 방향(왼→오른쪽)이 되게 한다.
+    ref_deg(사진 기울기)가 있으면 그 방향과 가장 잘 맞는 변을, 없으면 긴 변을 글자 방향으로 본다
+    """
+    edges = [p[(k + 1) % 4] - p[k] for k in range(4)]
+    if ref_deg is not None:
+        d = np.array([np.cos(np.radians(ref_deg)), np.sin(np.radians(ref_deg))])
+        k = int(np.argmax([e @ d / (np.linalg.norm(e) or 1) for e in edges]))
+    else:
+        k = 0 if np.linalg.norm(edges[0]) >= np.linalg.norm(edges[1]) else 1
+        if edges[k][0] < 0:  # 오른쪽을 향하는 변을 위쪽 변으로
+            k += 2
+    return np.roll(p, -k, axis=0)
+
+
+# 줄 끝이 위아래로 줄 두께의 이 비율 넘게 벗어나면, 각도가 작아도 기울기대로 펴서 읽는다
+TILTED_LINE_MAX_DRIFT = 0.25
+
+
+def _drifts(p: np.ndarray) -> bool:
+    """
+    수평 문서에서 이 줄을 감싸는 직사각형으로 자르면 안 되는지 (= 기울기대로 펴야 하는지).
+    TILTED_LINE_MIN_DEG 이상 기울었거나, 1° 이상 기울었는데 길어서 줄 끝이 위아래로 많이 벗어나면 True.
+    (실제 사례: 비스듬한 사진을 페이지째 돌려 편 뒤에도 원근 때문에 줄마다 -6°~+7° 기울기가 남았다. 3° 기운 긴 줄
+     "playlist 노을에 …" 는 끝이 줄 두께만큼 벗어나 윗줄이 섞여 읽혔고, 신뢰도가 낮아 통째로 버려졌다)
+    꼭짓점 순서(검출 모델이 준 그대로 p[0]→p[1] 이 위쪽 변)를 쓴다. 긴 변 기준으로 보면 세로로 더 긴 짧은 칸
+    (표의 "10")이 90° 기운 줄로 잘못 보여 돌려 읽혔다
+    """
+    top, side = p[1] - p[0], p[3] - p[0]
+    tilt = abs(np.degrees(np.arctan2(top[1], top[0]))) % 90
+    tilt = min(tilt, 90 - tilt)
+    if tilt >= TILTED_LINE_MIN_DEG:
+        return True
+    drift = np.linalg.norm(top) * np.sin(np.radians(tilt))
+    return tilt >= 1.0 and drift > TILTED_LINE_MAX_DRIFT * np.linalg.norm(side)
+
+
+def _tilted_line_image(crop: np.ndarray, poly: np.ndarray, ref_deg: float | None = None) -> np.ndarray | None:
+    """
+    기울어진 글자 줄(꼭짓점 4개)을 수평으로 펴서 잘라 낸다. 덜 기울었으면 None (직사각형으로 자르면 된다)
+    ref_deg: 사진 전체 기울기(_page_angle). 있으면 모든 줄을 그 방향 기준으로 편다
+    (실제 사례: 태블릿 화면을 비스듬히 찍은 사진 — 글자 줄이 약 60° 기울어 있어서 감싸는 직사각형에 옆 줄까지 섞여 들어가
+     39줄 중 "3:45", "VER" 두 줄만 읽혔다. 줄마다 펴서 읽으니 "재생 중인 트랙 출처", "자동재생" 등 대부분이 읽혔다.
+     다만 칩 버튼 "전체" 는 상자가 정사각형에 가까워 긴 변 기준으로 펴면 글자가 90° 누운 채 "IT" 로 읽혔다 → ref_deg 기준)
+    """
+    import cv2
+
+    p = poly.astype(np.float32)
+    if p.shape != (4, 2):
+        return None
+    if ref_deg is None and not _drifts(p):
+        return None
+    else:
+        p = _orient(p, ref_deg).astype(np.float32)
+    lw = int(round(max(np.linalg.norm(p[0] - p[1]), np.linalg.norm(p[3] - p[2]))))
+    lh = int(round(max(np.linalg.norm(p[0] - p[3]), np.linalg.norm(p[1] - p[2]))))
+    if lw < 2 or lh < 2:
+        return None
+    m = cv2.getPerspectiveTransform(p, np.float32([[0, 0], [lw, 0], [lw, lh], [0, lh]]))
+    out = cv2.warpPerspective(crop, m, (lw, lh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    if ref_deg is None and lh >= 1.5 * lw:  # 세로로 긴 줄(세로쓰기)은 눕혀서 읽는다 (PaddleOCR 기본 동작과 같음)
+        out = np.rot90(out)
+    return np.ascontiguousarray(out)
+
+
+def _level_sort_box(p: np.ndarray, ref_deg: float, center: np.ndarray) -> list[float]:
+    """
+    사진을 ref_deg 만큼 반대로 돌렸을 때 이 줄이 놓일 수평 직사각형. 읽기 순서(위→아래, 왼→오른쪽)는 이 좌표로 정한다.
+    줄 가운데와 줄 길이·두께로 만든다 — 꼭짓점을 그대로 돌려 감싸면, 원근 때문에 기울기가 조금 다른 줄은 상자가 위아래로 커져
+    아랫줄과 같은 행으로 묶였다 (실제 사례: "Jesse Gold - Airport Song (Visualizer)" 와 "Gold · 조회수 60만회" 가 섞임)
+    """
+    q = _orient(p, ref_deg)
+    lw = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
+    lh = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
+    t = np.radians(-ref_deg)
+    rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    cx, cy = (p.mean(axis=0) - center) @ rot.T + center
+    return [round(float(v), 1) for v in (cx - lw / 2, cy - lh / 2, cx + lw / 2, cy + lh / 2)]
+
+
 def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     """
     crop 이미지에서 글자 줄을 찾고 인식한다.
     돌려주는 값: [{"text", "confidence", "lang", "box"(crop 기준), "candidates"}] — 읽기 순서로 정렬됨
-    글줄이 비스듬히 기운 사진(1° 넘게)이면 줄마다 바로 세워 읽고, 기운 방향을 기준으로 행을 나눈다.
-    블록 전체는 바르더라도 기울거나 세로로 선 줄은 그 줄만 바로 세워 읽고, 잘 안 읽힌 줄은 180° 뒤집어 한 번 더 읽는다.
-    (실제 사례: 37° 기운 휴대폰 화면 사진 — 수평 상자로는 여러 줄이 한 행으로 겹쳐 "그림 속 글자" 가 한 덩어리로 나왔다)
+      사진 전체가 기울어 있으면 줄마다 "sort_box"(수평으로 돌린 좌표, 읽기 순서용)도 붙는다
+    기울거나 세로로 선 줄은 그 줄만 바로 세워 읽고, 잘 안 읽힌 줄은 180°(정사각형에 가까우면 90°·270° 도) 돌려 한 번 더 읽는다.
     """
-    polys = None
     if hasattr(ctx.engines, "detect_text_polys"):
         polys = ctx.engines.detect_text_polys(crop)
-        boxes = [[min(x for x, _ in p), min(y for _, y in p), max(x for x, _ in p), max(y for _, y in p)] for p in polys]
-    else:
-        boxes = ctx.engines.detect_text(crop)
-    if not boxes:
+    else:  # 꼭짓점을 주지 않는 엔진(테스트용 가짜 등)은 직사각형을 꼭짓점 4개로 본다
+        polys = [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]] for x1, y1, x2, y2 in ctx.engines.detect_text(crop)]
+    if not polys:
         return []
-    angle = text_angle(polys) if polys else 0.0
-    # 1° 넘게 기울면 바로 세워 읽는다. 긴 줄은 조금만 기울어도 수평 상자가 아래 줄까지 덮는다
-    # (실제 사례: 2.5° 기운 1800px 곡 제목 — 수평 상자 높이가 줄 높이의 두 배가 되어 아래 "etolies · 조회수" 줄까지 함께 읽혀
-    #  "HA OVAKAid" 로 나왔다(신뢰도 0.55). 예전 기준은 5° 였다)
-    tilted = abs(angle) > 1
     h, w = crop.shape[:2]
-    images, kept, kept_polys = [], [], []
-    for i, (x1, y1, x2, y2) in enumerate(boxes):
-        x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), min(w, int(round(x2))), min(h, int(round(y2)))
+    polys = [np.asarray(p, dtype=float) for p in polys]
+    polys = [p for p in polys if p.shape == (4, 2)]
+    ref = _page_angle(polys)
+    center = np.array([w / 2, h / 2])
+    images, kept, sort_boxes = [], [], []
+    any_tilted = False
+    for p in polys:
+        x1, y1 = max(0, int(p[:, 0].min())), max(0, int(p[:, 1].min()))
+        x2, y2 = min(w, int(round(p[:, 0].max()))), min(h, int(round(p[:, 1].max())))
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue
-        # 블록 전체가 기울지 않았어도, 이 줄 하나가 기울었거나 세로로 서 있으면 이 줄만 바로 세워 읽는다
-        # (실제 사례: 라면 포장지 사진 — 세로로 인쇄된 제목 "더 맛있게 매워진! 진라면 매운맛" 은 블록에 줄이 하나뿐이라
-        #  기울기를 못 정해 세로로 긴 그림 그대로 읽혔다 → "2"(0.31))
-        own = line_angle(polys[i]) if polys else None
-        upright = tilted or (own is not None and abs(own) > 1)
-        images.append(rotate_crop(crop, polys[i]) if upright else crop[y1:y2, x1:x2])
+        tilted = _tilted_line_image(crop, p, ref)
+        if tilted is None and (own := line_angle(p)) is not None and abs(own) > 45:
+            # 세로로 긴 글줄(꼭짓점 순서상 위쪽 변이 짧은 변)도 눕혀 읽는다
+            # (실제 사례: 라면 포장지 사진 — 세로로 인쇄된 제목 "더 맛있게 매워진! 진라면 매운맛" 이 세로로 긴 그림 그대로
+            #  읽혀 "2"(0.31)가 됐다. 잘못 눕힌 짧은 칸 글자("10")는 아래 read_either_way 가 90°·270° 로 다시 읽어 바로잡는다)
+            tilted = rotate_crop(crop, p)
+        images.append(tilted if tilted is not None else crop[y1:y2, x1:x2])
         kept.append([x1, y1, x2, y2])
-        kept_polys.append(polys[i] if polys else None)
+        sort_boxes.append(_level_sort_box(p, ref or 0.0, center))
+        any_tilted = any_tilted or tilted is not None
     recs = read_either_way(ctx, images)
-    lines = [clean_line({**rec, "box": box}) for rec, box in zip(recs, kept)]
-    if not tilted:
-        return sort_lines(drop_duplicate_lines(lines))
-    for line, poly in zip(lines, kept_polys):
-        line["poly"] = [[round(x, 1), round(y, 1)] for x, y in poly]
-        line["_rot_box"] = _rotated_box(poly, angle)
-    return sort_tilted_lines(drop_duplicate_lines(lines))
+    # 기운 줄이 있으면(사진 전체가 기울었거나, 페이지를 편 뒤에도 줄마다 기울기가 남았으면) 감싸는 직사각형이 위아래로 커져
+    # 윗줄·아랫줄이 한 행으로 묶인다 → 줄 가운데와 길이·두께로 만든 sort_box 로 읽기 순서를 정한다. 반듯한 문서는 예전 그대로
+    use_level = ref is not None or any_tilted
+    lines = []
+    for rec, box, sb in zip(recs, kept, sort_boxes):
+        line = {**rec, "box": box}
+        if use_level:
+            line["sort_box"] = sb
+        lines.append(clean_line(line))
+    return sort_lines(drop_duplicate_lines(lines))
 
 
 def line_angle(poly) -> float | None:
@@ -324,13 +435,32 @@ def sort_lines(lines: list[dict]) -> list[dict]:
     검출 모델은 줄을 아래→위 같은 뒤죽박죽 순서로 줄 때가 있어서(실제로 측정함) 직접 정렬해야 한다.
     각 줄에 "row"(몇 번째 행인지)를 붙여, 같은 행의 조각은 나중에 공백으로 이어 붙일 수 있게 한다.
     """
-    items = sorted(lines, key=lambda l: (l["box"][1] + l["box"][3]) / 2)
+    def key(l):  # 기울어진 사진은 수평으로 돌린 좌표(sort_box, ocr_lines 가 붙임)로 순서를 정한다
+        return l.get("sort_box") or l["box"]
+
+    items = sorted(lines, key=lambda l: (key(l)[1] + key(l)[3]) / 2)
+    tilted_hs = sorted(l["sort_box"][3] - l["sort_box"][1] for l in lines if l.get("sort_box"))
+    tilted_h = tilted_hs[len(tilted_hs) // 2] if tilted_hs else 0
     rows: list[list[dict]] = []
     for line in items:
-        y1, y2 = line["box"][1], line["box"][3]
+        x1, y1, x2, y2 = key(line)
         if rows:
-            ry1 = min(l["box"][1] for l in rows[-1])
-            ry2 = max(l["box"][3] for l in rows[-1])
+            ry1 = min(key(l)[1] for l in rows[-1])
+            ry2 = max(key(l)[3] for l in rows[-1])
+            if line.get("sort_box"):
+                # 기울어진 사진은 원근 때문에 한 줄도 오른쪽으로 갈수록 조금씩 올라가거나 내려간다. 행 전체 범위와 비교하면
+                # 아랫줄까지 같은 행으로 묶여서, 가로로 가장 가까운 조각 하나와만 비교한다
+                near = max(rows[-1], key=lambda l: (min(x2, key(l)[2]) - max(x1, key(l)[0]),
+                                                    -abs((key(l)[0] + key(l)[2]) / 2 - (x1 + x2) / 2)))
+                ry1, ry2 = key(near)[1], key(near)[3]
+                # 검출 상자는 글자보다 두껍게(unclip) 잡혀서 촘촘한 두 줄은 상자끼리 절반 넘게 겹친다
+                # (실제 사례: "재생 중인 트랙 출처" 와 바로 아랫줄 "playlist 노을에 …" 가 한 행으로 묶여 순서가 뒤바뀜).
+                # 겹침 대신 가운데 높이 차이가 줄 두께(중앙값 — "-" 같은 작은 조각의 두께에 끌려가지 않게)의 절반보다 작을 때만 같은 행으로 본다
+                if abs((y1 + y2) / 2 - (ry1 + ry2) / 2) < 0.5 * tilted_h:
+                    rows[-1].append(line)
+                    continue
+                rows.append([line])
+                continue
             overlap = min(y2, ry2) - max(y1, ry1)
             # 세로로 절반 이상 겹치면 같은 행으로 본다
             if overlap > 0.5 * min(y2 - y1, ry2 - ry1):
@@ -339,7 +469,7 @@ def sort_lines(lines: list[dict]) -> list[dict]:
         rows.append([line])
     out = []
     for r, row in enumerate(rows):
-        for line in sorted(row, key=lambda l: l["box"][0]):
+        for line in sorted(row, key=lambda l: key(l)[0]):
             out.append({**line, "row": r})
     return out
 

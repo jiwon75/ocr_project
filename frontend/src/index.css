@@ -486,6 +486,69 @@ select {
   color: var(--muted);
   line-height: 1.8;
 }
+.hwp-preview {
+  min-height: 100%;
+  padding: 4px 0 16px;
+  background: #f1f3f5;
+}
+.hwp-preview-note {
+  position: sticky;
+  top: -12px;
+  z-index: 1;
+  padding: 8px 10px;
+  margin: -4px 0 12px;
+  background: #f1f3f5;
+  color: var(--muted);
+  font-size: 12px;
+}
+.hwp-paper {
+  box-sizing: border-box;
+  width: min(100%, 760px);
+  min-height: 900px;
+  margin: 0 auto;
+  padding: 64px 58px;
+  background: #fff;
+  border: 1px solid #dee2e6;
+  box-shadow: 0 2px 8px #00000012;
+  color: #212529;
+  font-family: 'Malgun Gothic', '맑은 고딕', sans-serif;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.hwp-original-block {
+  min-height: 1em;
+  margin: 0 0 12px;
+  padding: 2px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: pre-wrap;
+}
+.hwp-original-block.selected {
+  outline: 2px solid #4dabf7;
+  background: #e7f5ff;
+}
+.hwp-running-text {
+  color: #868e96;
+  font-size: 12px;
+}
+.hwp-original-image {
+  display: block;
+  max-width: 100%;
+  max-height: 560px;
+  margin: 8px auto;
+  object-fit: contain;
+}
+.hwp-original-table {
+  width: 100%;
+  border-collapse: collapse;
+  line-height: 1.5;
+}
+.hwp-original-table td {
+  min-width: 24px;
+  padding: 5px 7px;
+  border: 1px solid #868e96;
+  vertical-align: top;
+}
 
 .page-sep {
   text-align: center;
