@@ -174,8 +174,8 @@ copy .env.example .env
 | 항목 | 기본값 | 설명 |
 |---|---|---|
 | `MAX_FILE_SIZE_MB` | 20 | 업로드 최대 크기. 넘으면 413 + "파일 크기는 20MB 이하만 가능합니다." (스캔 PDF 20쪽 기준) |
-| `MAX_PAGES` | 20 | PDF 최대 페이지 |
-| `PROCESS_TIMEOUT_SEC` | 120 | 파일 하나(1~3단계) 시간 제한. 스캔본 20쪽 × 약 5초 = 약 100초 |
+| `MAX_PAGES` | 30 | PDF 최대 페이지 |
+| `PROCESS_TIMEOUT_SEC` | 200 | 파일 하나(1~3단계) 시간 제한. 스캔본 30쪽 × 약 5초 = 약 150초 |
 | `OCR_CONFIDENCE_THRESHOLD` | 0.8 | 이보다 낮으면 "추출 실패" |
 | `TABLE_CELL_CONFIDENCE_THRESHOLD` | 0.7 | 표 칸만 따로 쓰는 신뢰도 기준. 이보다 낮으면 칸 글자 뒤에 (?) |
 | `OCR_CONFIDENCE_AGG` | min | 블록 점수 = 글자 수 가중 평균(`mean`) 또는 최솟값(`min`). 저사양 PC 실험으로 min (원래 mean) |
@@ -324,7 +324,7 @@ npm run dev
 | 디지털 PDF 2쪽 | 6 | 3.5초 |
 | HWPX | 5 | 0.2초 |
 
-→ 스캔본은 **페이지당 약 5초** 라서 120초 제한이면 대략 **20쪽**까지입니다 (MAX_PAGES=20 과 맞춤). 더 긴 스캔본은 `PROCESS_TIMEOUT_SEC` 를 늘리세요.
+→ 스캔본은 **페이지당 약 5초** 라서 200초 제한이면 대략 **30쪽**까지입니다 (MAX_PAGES=30 과 맞춤). 더 긴 스캔본은 `PROCESS_TIMEOUT_SEC` 를 늘리세요.
 
 ---
 

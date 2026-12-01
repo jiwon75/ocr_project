@@ -46,7 +46,7 @@ class Settings(BaseSettings):
 
     # ---- 업로드 제한 ----
     MAX_FILE_SIZE_MB: int = 10
-    MAX_PAGES: int = 20
+    MAX_PAGES: int = 30
 
     # ---- 처리 시간 / 워커 ----
     PROCESS_TIMEOUT_SEC: int = 200  # 파일 하나(1~3단계 전체)의 처리 시간 제한
@@ -147,7 +147,7 @@ class Settings(BaseSettings):
     # 늘리면 메모리를 조금 더 쓴다 (4B 모델 기준 8192 면 수백 MB 정도 더). 요약·교정 요청에는 적용하지 않는다
     AI_OCR_NUM_CTX: int = 8192
     # 요청 하나를 기다려 줄 최대 시간(초). 첫 요청은 모델을 GPU/메모리에 올리느라 1~3분 걸릴 수 있다
-    OLLAMA_TIMEOUT_SEC: int = 300
+    OLLAMA_TIMEOUT_SEC: int = 500
     # 긴 문서는 이 글자 수 단위로 나눠 LLM 에 보낸다 (한 번에 너무 많이 보내면 느려지고 뒷부분을 놓친다)
     LLM_CHUNK_CHARS: int = 2500
     # 교정 제안 안전장치: 틀린 부분과 고친 글자가 (자모 단위로) 이 비율 이상 닮아야 제안으로 받아 준다.
