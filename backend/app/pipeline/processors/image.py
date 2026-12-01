@@ -287,6 +287,176 @@ _LETTER_RE = re.compile(r"[A-Za-z가-힣]")
 _HANGUL_RE = re.compile(r"[가-힣]")
 
 
+def _cell(row: int, col: int, text: str | None, threshold: float, conf=None) -> dict:
+    """값 표 칸 하나. 신뢰도 미달이면 글자를 넣지 않고 실패로 둔다 ([규칙 2]). text 가 None 이면 못 읽은 칸."""
+    if text is None:
+        return {"row": row, "col": col, "rowspan": 1, "colspan": 1, "text": None, "raw_text": None,
+                "confidence": None, "status": "failed"}
+    ok = conf is None or conf >= threshold
+    c = {"row": row, "col": col, "rowspan": 1, "colspan": 1, "text": text if ok else None,
+         "raw_text": text, "confidence": conf, "status": "done" if ok else "failed"}
+    if not ok:
+        c["uncertain_text"] = text
+    return c
+
+
+def _bg_color(img: np.ndarray):
+    border = np.concatenate([img[0, :, :3], img[-1, :, :3], img[:, 0, :3], img[:, -1, :3]]).astype(int)
+    return np.median(border, axis=0)
+
+
+def hbar_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = None) -> dict | None:
+    """
+    가로 막대그래프 → 표 (| 구분 | 값 |). 모양이 안 맞으면 None.
+      왼쪽에 항목 이름이 세로로 늘어서고(오른쪽 끝이 나란함), 같은 높이 오른쪽에 숫자가 하나씩 있으면 가로 막대로 본다.
+      그림이 있으면 이름과 숫자 사이에 막대(배경과 다른 색)가 이어지는지, 없으면 아래쪽 가로축 눈금이 있는지 확인한다
+      (이름: 값 이 나란한 글 상자를 그래프로 잘못 보지 않게).
+    실제 사례(테스트 가로 막대 "분야별 정부 지원 사업 만족도"): 이름·값을 모두 바르게 읽었는데 세로 막대 규칙만 있어
+    표를 만들지 못했다.
+    """
+    lines = _split_number_lines(lines)
+    nums = [l for l in lines if _is_number(l["text"]) and (l.get("confidence") is None or l["confidence"] >= threshold)]
+    words = [l for l in lines if _LETTER_RE.search(l["text"] or "") and not _is_number(l["text"])]
+    if len(nums) < 3 or len(words) < 3:
+        return None
+    pairs = []
+    for w in sorted(words, key=_cy):
+        h = w["box"][3] - w["box"][1]
+        same = [n for n in nums if abs(_cy(n) - _cy(w)) <= 0.5 * h and n["box"][0] > w["box"][2]]
+        if len(same) == 1:
+            pairs.append((w, same[0]))
+    if len(pairs) < 3:
+        return None
+    heights = sorted(w["box"][3] - w["box"][1] for w, _ in pairs)
+    lh = heights[len(heights) // 2]
+    rights = [w["box"][2] for w, _ in pairs]
+    if max(rights) - min(rights) > 1.0 * lh:  # 이름이 오른쪽 정렬로 늘어서 있어야 한다
+        return None
+    if img is not None:
+        bg = _bg_color(img)
+        for w, n in pairs:
+            y = int(_cy(w))
+            x0, x1 = int(max(rights) + 0.3 * lh), int(n["box"][0] - 2)
+            if x1 - x0 < lh or y < 0 or y >= img.shape[0]:
+                return None
+            row = img[max(0, y - 2):y + 3, x0:x1, :3].astype(int)
+            if (np.abs(row - bg).max(axis=2) > 15).any(axis=0).mean() < 0.6:
+                return None  # 이름과 숫자 사이에 막대가 없다
+    else:
+        used = {id(n) for _, n in pairs}
+        below = [n for n in nums if id(n) not in used and _cy(n) > max(_cy(w) for w, _ in pairs)]
+        if len(below) < 3:
+            return None  # 그림이 없으면 아래쪽 가로축 눈금으로라도 그래프인지 확인한다
+    cells = [_cell(0, 0, "구분", threshold), _cell(0, 1, "값", threshold)]
+    for r, (w, n) in enumerate(pairs, start=1):
+        cells += [_cell(r, 0, w["text"], threshold, w.get("confidence")), _cell(r, 1, n["text"], threshold, n.get("confidence"))]
+    return {"n_rows": len(pairs) + 1, "n_cols": 2, "cells": cells}
+
+
+def _colored(px: np.ndarray) -> np.ndarray:
+    """색이 있는 픽셀(채널 차이 50 이상). 검정·회색 글자와 흰 배경, 회색 눈금선은 빠진다."""
+    return (px.max(axis=-1) - px.min(axis=-1)) >= 50
+
+
+def _line_legend(img: np.ndarray, lines: list[dict], skip: set, lh: float) -> list[tuple[str, np.ndarray]] | None:
+    """
+    꺾은선 범례: 낱말 바로 왼쪽(또는 글자 상자 앞부분)에 색 선분이 있는 낱말들. 돌려주는 값: [(이름, 선 색)].
+    선분은 얇아서 막대 범례 네모 찾기(_swatches)로는 안 잡힌다 (실제 사례: "—수출", "수입" 앞의 4픽셀 굵기 선).
+    """
+    out = []
+    for l in lines:
+        name = re.sub(r"^[^A-Za-z가-힣]+|[^A-Za-z가-힣)]+$", "", l["text"] or "").strip()
+        if id(l) in skip or not name or (l.get("confidence") or 1.0) < 0.6:
+            continue
+        x0, y0, x1, y1 = l["box"]
+        region = img[max(0, int(y0)):int(y1), max(0, int(x0 - 3 * lh)):int(min(x1, x0 + 1.5 * lh)), :3].astype(int)
+        px = region.reshape(-1, 3)
+        px = px[_colored(px)]
+        if len(px) >= 0.5 * lh:
+            out.append((name, np.median(px, axis=0)))
+    if len(out) < 2 or any(np.abs(a[1] - b[1]).max() <= 30 for i, a in enumerate(out) for b in out[i + 1:]):
+        return None
+    return out
+
+
+def line_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = None) -> dict | None:
+    """
+    여러 계열 꺾은선 → 표 (| 구분 | 계열 이름… |). 그림이 있어야 한다. 모양이 안 맞으면 None.
+      1) 아래쪽 이름 줄 = 항목, 숫자는 가로 위치가 가까운 항목에 (왼쪽 세로축 눈금은 뺀다)
+      2) 범례: 낱말 앞 색 선분 (_line_legend)
+      3) 값마다 둘레(점·선·색 글자)의 색 픽셀을 범례 색 중 가장 가까운 것으로 나눠, 한 색이 70% 이상이면 그 계열
+         선이 교차하는 곳처럼 섞이면 포기 ([규칙 3]: 어느 계열 값인지 짐작하지 않는다)
+      4) 못 읽은 값은 "추출 실패" 칸 ([규칙 2]). 한 항목에 같은 계열 값이 둘이거나, 빈 칸이 절반을 넘으면 포기
+    실제 사례(테스트 "분기별 수출·수입 추이"): 분기마다 값이 위아래 2개인데 선이 교차해 위·아래 순서로는 계열을 알 수 없고,
+    3분기 값은 OCR 이 읽지 못했다.
+    """
+    if img is None:
+        return None
+    lines = _split_number_lines(lines)
+    nums = [l for l in lines if _is_number(l["text"]) and (l.get("confidence") is None or l["confidence"] >= threshold)]
+    words = [l for l in lines if (l["text"] or "").strip() and not _is_number(l["text"])]
+    if len(nums) < 3 or not words:
+        return None
+    lowest = max(_cy(n) for n in nums)
+    below: dict[int, list[dict]] = {}
+    for w in words:
+        if _cy(w) > lowest:
+            below.setdefault(w["row"], []).append(w)
+    cats = next((sorted(below[r], key=_cx) for r in sorted(below) if len(below[r]) >= 2), None)
+    if not cats and below:
+        # 항목 이름이 한 줄로 읽힌 경우("1분기 2분기 3분기 4분기") 낱말마다 나눠 본다
+        first = sorted(below[min(below)], key=_cx)
+        if len(first) == 1 and len(_split_words(first[0])) >= 2:
+            cats = _split_words(first[0])
+    if not cats:
+        return None
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines if l["text"])
+    lh = heights[len(heights) // 2]
+    # 범례가 한 줄("—수출 수입")로 읽혀도 낱말마다 나눠 앞의 색 선분을 본다.
+    # 그래프 위쪽(가장 위 숫자보다 위)의 낱말만 보고, 점을 글자로 읽은 잡음("C")은 뺀다
+    # (실제 사례: 파란 선 옆 점을 읽은 "C" 가 "C = 파랑" 범례가 되어 진짜 "수출 = 파랑" 과 겹쳤다)
+    top = min(_cy(n) for n in nums)
+    legend_words = [p for w in words if _cy(w) < top and id(w) not in {id(c) for c in cats}
+                    for p in _split_words(w) if not _is_noise_chunk(p["text"])]
+    legend = _line_legend(img, legend_words, set(), lh)
+    if not legend:
+        return None
+    centers = [_cx(c) for c in cats]
+    spacing = min(b - a for a, b in zip(centers, centers[1:]))
+    values = [n for n in nums if _cx(n) >= centers[0] - spacing / 2 and _cy(n) < _cy(cats[0])]
+    refs = np.stack([c for _, c in legend])
+    grid: dict[tuple[int, int], dict] = {}
+    for v in values:
+        i = min(range(len(cats)), key=lambda k: abs(centers[k] - _cx(v)))
+        if abs(centers[i] - _cx(v)) > 0.6 * spacing:
+            continue
+        x0, y0, x1, y1 = v["box"]
+        w, h = x1 - x0, y1 - y0
+        window = img[max(0, int(y0 - h)):int(y1 + h), max(0, int(x0 - 0.5 * w)):int(x1 + 0.5 * w), :3].astype(int).reshape(-1, 3)
+        px = window[_colored(window)]
+        if len(px) < 5:
+            return None
+        if len(px) > 0.5 * len(window):
+            # 값 둘레가 절반 넘게 색이면 막대(칸) 위에 적힌 값이다 → 꺾은선이 아니다.
+            # 실제 사례(빗금 누적 막대): 막대 규칙이 거절한 그래프를 꺾은선으로 보고, 못 읽은 층을 말없이 뺀 표를 만들었다
+            return None
+        nearest = np.abs(px[:, None, :] - refs[None, :, :]).max(axis=2).argmin(axis=1)
+        counts = np.bincount(nearest, minlength=len(legend))
+        s = int(counts.argmax())
+        if counts[s] < 0.7 * len(px) or (i, s) in grid:
+            return None
+        grid[(i, s)] = v
+    if len(grid) * 2 < len(cats) * len(legend):
+        return None
+    cells = [_cell(0, 0, "구분", threshold)] + [_cell(0, k + 1, name, threshold) for k, (name, _) in enumerate(legend)]
+    for i, cat in enumerate(cats, start=1):
+        cells.append(_cell(i, 0, cat["text"], threshold, cat.get("confidence")))
+        for k in range(len(legend)):
+            v = grid.get((i - 1, k))
+            cells.append(_cell(i, k + 1, v["text"] if v else None, threshold, v.get("confidence") if v else None))
+    return {"n_rows": len(cats) + 1, "n_cols": len(legend) + 1, "cells": cells}
+
+
 def _is_year(text: str) -> bool:
     t = text.strip()
     return t.isdigit() and len(t) == 4 and 1900 <= int(t) <= 2100
@@ -298,19 +468,36 @@ def _split_number_lines(lines: list[dict]) -> list[dict]:
     위치는 글자 수 비율로 나눈다 (OCR 이 글자 위치를 주지 않으므로). 행 번호·신뢰도는 그대로 둔다.
     실제 사례(묶은 막대 "연도별 학교급 학생 수"): 같은 높이의 막대 값 8개가 한 줄로 읽혔고,
     _is_number 가 띄어쓰기를 지우고 보아서 "135129…" 숫자 하나로 여겨 표를 만들지 못했다.
+    아울러 숫자 앞뒤에 붙은 잡음 글자(꺾은선 점을 읽은 "C 1,550" 의 "C")는 떼어 낸다.
     """
     out = []
     for l in lines:
         text = l["text"] or ""
         chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
-        if len(chunks) < 2 or not all(_NUMBER_RE.match(text[a:b]) for a, b in chunks):
+        numeric = [(a, b) for a, b in chunks if _NUMBER_RE.match(text[a:b])]
+        noise = [(a, b) for a, b in chunks if (a, b) not in numeric and _is_noise_chunk(text[a:b])]
+        if len(chunks) < 2 or not numeric or len(numeric) + len(noise) != len(chunks):
             out.append(l)
             continue
         x0, y0, x1, y1 = l["box"]
         n = len(text)
-        for a, b in chunks:
+        for a, b in numeric:
             out.append({**l, "text": text[a:b], "box": [x0 + (x1 - x0) * a / n, y0, x0 + (x1 - x0) * b / n, y1]})
     return out
+
+
+def _is_noise_chunk(t: str) -> bool:
+    """점·네모 같은 표시를 글자로 잘못 읽은 조각: 한글이 없고 영문 1글자 이하인 것 ("C", "¤", "•")."""
+    return not re.search(r"[가-힣]", t) and len(re.findall(r"[A-Za-z]", t)) <= 1 and not re.search(r"\d", t)
+
+
+def _split_words(line: dict) -> list[dict]:
+    """한 줄로 읽힌 항목 이름 줄("1분기 2분기 3분기 4분기")을 낱말마다 나눈다 (위치는 글자 수 비율)."""
+    text = line["text"] or ""
+    chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    x0, y0, x1, y1 = line["box"]
+    n = max(1, len(text))
+    return [{**line, "text": text[a:b], "box": [x0 + (x1 - x0) * a / n, y0, x0 + (x1 - x0) * b / n, y1]} for a, b in chunks]
 
 
 def _value_layout(values: list[dict]) -> str:
@@ -423,12 +610,14 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     chart = block.get("chart_table")
     threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
-        chart = chart_to_table(lines, threshold, crop)
+        chart = (chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
+                 or line_to_table(lines, threshold, crop))
     elif chart is None and block.get("source") == "hwp" and lines:
         # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
         # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
         # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
-        chart = _hwp_chart(chart_to_table(lines, threshold, crop) or parse_pie(lines, threshold), lines)
+        chart = _hwp_chart(chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
+                           or line_to_table(lines, threshold, crop) or parse_pie(lines, threshold), lines)
 
     # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
     # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다).

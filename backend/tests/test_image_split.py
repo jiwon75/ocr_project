@@ -247,3 +247,91 @@ def test_split_word_is_reread_as_one():
     rejoin_split_words(ctx, crop, far + [])
     rejoin_split_words(ctx, crop, lines[1:])
     assert ctx.engines.calls == 0
+
+
+
+def _line_image(first_h, n=10, letter_h=23):
+    """줄 이미지: 맨 앞 덩어리(높이 first_h, 정사각형) + 글자 n 개(높이 letter_h)"""
+    import cv2
+    import numpy as np
+
+    img = np.full((56, 320, 3), 255, np.uint8)
+    top = 28 - first_h // 2
+    cv2.rectangle(img, (6, top), (6 + first_h - 1, top + first_h - 1), (60, 60, 60), -1)
+    for k in range(n):
+        x = 50 + 26 * k
+        cv2.rectangle(img, (x, 40 - letter_h + 1), (x + 18, 40), (60, 60, 60), -1)
+    return img
+
+
+class _ReadEngines:
+    """recognize 에 들어온 이미지 순서대로 정해 둔 글자를 돌려준다 ([뒷부분, 앞 덩어리만])"""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), 0
+
+    def recognize(self, images, language):
+        self.calls += 1
+        return [{"text": t, "confidence": 0.99, "lang": "ko", "candidates": None} for t in self.answers[:len(images)]]
+
+
+def test_leading_logo_is_not_read_as_letter():
+    """SPRi 꼬리말: 육각형 S 로고가 글자 "S" 로 읽혀 "SSPRi소프트웨어정책연구소". 맨 앞의 큰 그림 덩어리를 빼고 다시 읽는다.
+    뒷부분만 읽으면 '앞 글자만 빠진 것'과 같고, 그림만 따로 읽어도 그 글자일 때만 받아들인다. 뺀 글자는 graphic_prefix 로 남긴다."""
+    from types import SimpleNamespace
+
+    from app.pipeline.processors.common import _drop_leading_graphic
+
+    settings = SimpleNamespace(OCR_CONFIDENCE_THRESHOLD=0.8)
+    rec = {"text": "SSPRi소프트웨어", "confidence": 0.99}
+    logo = _line_image(34)
+
+    ctx = SimpleNamespace(engines=_ReadEngines("SPRi소프트웨어", "'S"), language="auto", settings=settings)
+    out = _drop_leading_graphic(ctx, logo, rec)
+    assert out["text"] == "SPRi소프트웨어" and out["graphic_prefix"] == "S"
+    # 그림만 따로 읽었을 때 뺀 글자가 아니면 원래대로 (진짜 글자를 지우지 않는다)
+    ctx = SimpleNamespace(engines=_ReadEngines("SPRi소프트웨어", "■"), language="auto", settings=settings)
+    assert _drop_leading_graphic(ctx, logo, rec) is rec
+    # 뒷부분이 '앞 글자만 빠진 것'이 아니면 원래대로
+    ctx = SimpleNamespace(engines=_ReadEngines("SPRi소프트웨", "S"), language="auto", settings=settings)
+    assert _drop_leading_graphic(ctx, logo, rec) is rec
+
+
+def test_leading_capital_is_not_a_logo():
+    """지도 범례 "CS mandatory …": 소문자가 많은 영어 줄에서 맨 앞 대문자 C(소문자보다 1.4배 큼)를 로고로 보고 지워
+    "S mandatory …" 가 됐다. 뒤 글자 중 큰 글자(대문자) 높이와 비교하므로 대문자는 로고가 아니다 — 다시 읽지도 않는다."""
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+
+    from app.pipeline.processors.common import _drop_leading_graphic
+
+    img = np.full((40, 320, 3), 255, np.uint8)
+    for k, h in enumerate([13, 13, 9, 9, 9, 9, 13, 9, 9, 9]):  # C S m a n d t o r y — 대문자·키 큰 글자 13, 소문자 9
+        x = 6 + 14 * k
+        cv2.rectangle(img, (x, 30 - h + 1), (x + 10, 30), (60, 60, 60), -1)
+    engines = _ReadEngines("S mandatory", "c")
+    ctx = SimpleNamespace(engines=engines, language="auto", settings=SimpleNamespace(OCR_CONFIDENCE_THRESHOLD=0.8))
+    rec = {"text": "CS mandatory", "confidence": 0.99}
+    assert _drop_leading_graphic(ctx, img, rec) is rec and engines.calls == 0
+
+
+def test_same_shape_lowercase_after_capital_is_uppercased_by_height():
+    """범례 "No CS" 가 "No Cs" 로 읽혔다 (S·s 는 모양이 같고 크기만 다름). 사진에서 s 가 앞의 C 와 키가 같으면 대문자로 바꾼다."""
+    import cv2
+    import numpy as np
+
+    from app.pipeline.processors.common import _fix_same_shape_case
+
+    def line(heights):
+        img = np.full((40, 200, 3), 255, np.uint8)
+        for k, h in enumerate(heights):
+            x = 6 + 16 * k
+            cv2.rectangle(img, (x, 30 - h + 1), (x + 10, 30), (60, 60, 60), -1)
+        return img
+
+    rec = {"text": "No Cs", "confidence": 0.99}
+    out = _fix_same_shape_case(line([13, 9, 13, 13]), rec)  # N o C S — s 가 C 와 키가 같다
+    assert out["text"] == "No CS" and out["case_fixed_from"] == "No Cs"
+    assert _fix_same_shape_case(line([13, 9, 13, 9]), rec) is rec  # 진짜 소문자 s 는 그대로
+    assert _fix_same_shape_case(line([13, 9, 13]), rec) is rec  # 글자와 덩어리 수가 안 맞으면 재지 않는다

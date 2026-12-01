@@ -705,3 +705,62 @@ def test_chart_to_table_splits_numbers_read_as_one_line():
     for c in chart_to_table(lines, 0.8)["cells"]:
         rows.setdefault(c["row"], []).append(c["text"])
     assert rows == {0: ["구분", "계열1", "계열2", "계열3"], 1: ["2021", "267", "135", "129"], 2: ["2022", "266", "132", "126"]}
+
+
+def _rows_of(table):
+    rows = {}
+    for c in table["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    return rows
+
+
+def test_hbar_to_table_horizontal_bars():
+    """
+    실제 사례(테스트 가로 막대 "분야별 정부 지원 사업 만족도"): 이름·값을 바르게 읽었는데 세로 막대 규칙만 있어 표를 못 만들었다.
+    왼쪽 이름(오른쪽 끝이 나란함) + 같은 높이 오른쪽 숫자 + 그 사이 막대 → | 구분 | 값 |. 막대가 없으면(글 상자) 표를 만들지 않는다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import hbar_to_table
+
+    img = np.full((300, 500, 3), 255, np.uint8)
+    lines = []
+    for i, (name, v, length) in enumerate([("청년 일자리", "4.2", 250), ("디지털교육", "3.9", 230), ("문화바우처", "4.5", 270)]):
+        y = 40 + i * 60
+        img[y:y + 24, 130:130 + length] = (44, 160, 44)
+        lines += [{"text": name, "confidence": 0.99, "box": [20, y, 120, y + 24]},
+                  {"text": v, "confidence": 0.99, "box": [140 + length, y, 170 + length, y + 24]}]
+    assert _rows_of(hbar_to_table(sort_lines(lines), 0.8, img)) == {
+        0: ["구분", "값"], 1: ["청년 일자리", "4.2"], 2: ["디지털교육", "3.9"], 3: ["문화바우처", "4.5"]}
+    assert hbar_to_table(sort_lines(lines), 0.8, np.full((300, 500, 3), 255, np.uint8)) is None  # 막대 없음
+
+
+def test_line_to_table_series_by_line_color():
+    """
+    실제 사례(테스트 "분기별 수출·수입 추이"): 분기마다 값이 위아래 2개인데 선이 교차해 위·아래로는 계열을 알 수 없었다.
+    값 둘레의 선 색을 범례(낱말 앞 색 선분) 색과 짝짓는다. 못 읽은 값은 실패 칸으로 둔다 ([규칙 2]).
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import line_to_table
+
+    blue, orange = (31, 119, 180), (255, 127, 14)
+    img = np.full((320, 600, 3), 255, np.uint8)
+    img[24:28, 100:130] = blue
+    img[24:28, 300:330] = orange  # 범례 선분
+    lines = [{"text": "수출", "confidence": 0.99, "box": [135, 15, 185, 38]},
+             {"text": "수입", "confidence": 0.99, "box": [335, 15, 385, 38]}]
+    points = {0: [("1,520", blue, 120), ("1,480", orange, 200)],  # 1분기: 수출이 위
+              1: [("1,600", orange, 110), ("1,580", blue, 190)],  # 2분기: 교차해서 수입이 위
+              2: [("1,720", blue, 120)]}  # 3분기: 수입 값은 못 읽음
+    for i, pts in points.items():
+        x = 120 + i * 180
+        for text, color, y in pts:
+            img[y + 24:y + 32, x - 4:x + 4] = color  # 값 바로 아래 점
+            lines.append({"text": text, "confidence": 0.99, "box": [x - 25, y, x + 25, y + 22]})
+        lines.append({"text": f"{i + 1}분기", "confidence": 0.99, "box": [x - 25, 280, x + 25, 300]})
+    rows = _rows_of(line_to_table(sort_lines(lines), 0.8, img))
+    assert rows == {0: ["구분", "수출", "수입"], 1: ["1분기", "1,520", "1,480"],
+                    2: ["2분기", "1,580", "1,600"], 3: ["3분기", "1,720", None]}

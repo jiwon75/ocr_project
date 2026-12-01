@@ -208,6 +208,115 @@ def _level_sort_box(p: np.ndarray, ref_deg: float, center: np.ndarray) -> list[f
     return [round(float(v), 1) for v in (cx - lw / 2, cy - lh / 2, cx + lw / 2, cy + lh / 2)]
 
 
+_LETTERS_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]")
+LEADING_GRAPHIC_MIN_HEIGHT = 1.35  # 줄 맨 앞 덩어리가 뒤 큰 글자 높이(상위 10%)의 이 배수 이상이면 로고·아이콘으로 의심
+LEADING_GRAPHIC_INK_DIFF = 60  # 배경색과 이만큼 다르면 잉크
+
+
+def _ink_groups(img: np.ndarray) -> tuple[np.ndarray, list[tuple[int, int]]]:
+    """줄 이미지에서 빈 세로줄로 나뉜 잉크 덩어리들의 (왼쪽 x, 오른쪽 x) 목록. 배경색 = 테두리 픽셀 중앙값"""
+    g = img.astype(np.int16)
+    border = np.concatenate([g[0], g[-1], g[:, 0], g[:, -1]])
+    ink = np.abs(g - np.median(border, axis=0)).max(axis=-1) > LEADING_GRAPHIC_INK_DIFF if g.ndim == 3 else \
+        np.abs(g - np.median(border)) > LEADING_GRAPHIC_INK_DIFF
+    groups, start = [], None
+    for x, c in enumerate(list(ink.any(axis=0)) + [False]):
+        if c and start is None:
+            start = x
+        elif not c and start is not None:
+            groups.append((start, x))
+            start = None
+    return ink, groups
+
+
+def _drop_leading_graphic(ctx, img: np.ndarray, rec: dict) -> dict:
+    """
+    줄 맨 앞의 로고·아이콘이 글자로 읽혔으면 그 부분을 빼고 다시 읽는다.
+    (실제 사례: SPRi 보고서 꼬리말 — 육각형 안에 S 모양이 있는 로고가 글자 "S" 로 읽혀 "SSPRi소프트웨어정책연구소" 가 됐다)
+    맨 앞 잉크 덩어리가 뒤의 큰 글자들보다 LEADING_GRAPHIC_MIN_HEIGHT 배 이상 크고 정사각형에 가까울 때만 의심한다.
+    그 덩어리를 빼고 다시 읽은 결과가 "원래 결과에서 앞 1~2글자만 빠진 것"과 같고 신뢰도도 기준 이상일 때만 받아들인다.
+    그림을 무슨 글자라고 짐작하지 않는다 — 뺀 글자는 결과 JSON 의 "graphic_prefix" 에 남긴다 [규칙 2]
+    """
+    text = (rec.get("text") or "").strip()
+    if len(text) < 3 or img.shape[0] < 8:
+        return rec
+    ink, groups = _ink_groups(img)
+    if len(groups) < 3:
+        return rec
+
+    def height(a, b):
+        rows = np.where(ink[:, a:b].any(axis=1))[0]
+        return rows.max() - rows.min() + 1
+
+    (a0, b0), rest = groups[0], groups[1:]
+    # 뒤 글자들 중 "큰 글자"(대문자·받침 있는 한글) 높이와 비교한다. 중앙값과 비교하면 영어는 소문자 높이가 기준이 돼서
+    # 줄 맨 앞 대문자 "C" 가 로고로 잘못 보였다 (실제 사례: 지도 범례 "CS mandatory …" → "S mandatory …")
+    h0, hm = height(a0, b0), float(np.percentile([height(a, b) for a, b in rest], 90))
+    if not (h0 >= LEADING_GRAPHIC_MIN_HEIGHT * hm and 0.6 <= (b0 - a0) / h0 <= 1.6):
+        return rec
+    cut = b0 + max(1, (rest[0][0] - b0) // 2)  # 그림과 첫 글자 사이 빈칸의 가운데에서 자른다
+    pad = max(4, int(hm))
+
+    def with_margin(part):
+        """자른 조각 둘레에 배경색 여백을 붙인다. 가장자리에 붙은 글자는 인식 모델이 빠뜨리기 쉽다"""
+        bg = np.median(np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]]), axis=0).astype(img.dtype)
+        canvas = np.empty((part.shape[0], part.shape[1] + 2 * pad) + part.shape[2:], img.dtype)
+        canvas[:] = bg
+        canvas[:, pad:pad + part.shape[1]] = part
+        return np.ascontiguousarray(canvas)
+
+    again, alone = ctx.engines.recognize([with_margin(img[:, cut:]), with_margin(img[:, :cut])], ctx.language)
+    new = (again.get("text") or "").strip()
+    dropped = len(text) - len(new)
+    if not (new and text.endswith(new) and 1 <= dropped <= 2
+            and (again.get("confidence") or 0) >= ctx.settings.OCR_CONFIDENCE_THRESHOLD):
+        return rec
+    # 뺀 글자가 정말 그 그림에서 나왔는지: 그림만 따로 읽어도 같은 글자여야 한다.
+    # (실제 사례: 지도 범례의 색 네모를 그림으로 보고 빼고 읽었더니 바로 뒤 진짜 글자 "C" 까지 빠져
+    #  "CS mandatory …" 가 "S mandatory …" 가 됐다. 색 네모만 따로 읽으면 "C" 가 아니다)
+    # 문장부호는 빼고 글자만 비교한다 (SPRi 로고만 따로 읽으면 "'S" 로 읽힌다)
+    # 자동 언어 선택이면 한국어·영어 후보 중 하나라도 같으면 된다 (로고를 영어 모델은 "$", 한국어 모델은 "'S" 로 읽었다)
+    want = _LETTERS_RE.findall(text[:dropped])
+    alone_texts = [c["text"] for c in (alone.get("candidates") or {}).values()] or [alone.get("text") or ""]
+    if not want or not any(_LETTERS_RE.findall(t or "") == want for t in alone_texts):
+        return rec
+    return {**again, "graphic_prefix": text[:dropped]}
+
+
+_SAME_SHAPE_LOWER = set("cosvwxz")  # 대문자와 모양이 같고 크기만 다른 소문자
+CASE_SAME_HEIGHT = 0.88  # 이 소문자의 잉크 높이가 바로 앞 대문자의 이 비율 이상이면 사실은 대문자
+
+
+def _fix_same_shape_case(img: np.ndarray, rec: dict) -> dict:
+    """
+    대문자 바로 뒤의 소문자 c·o·s·v·w·x·z 가 사진에서는 앞 대문자와 키가 같으면 대문자로 바꾼다.
+    (실제 사례: 지도 범례 "No CS" 가 "No Cs" 로 읽혔다. S 와 s 는 모양이 같고 크기만 달라 작은 글씨에서 헷갈린다.
+     두 인식 모델 모두 "Cs" 였지만 사진에서 재 보면 s 가 C 와 키가 같다)
+    글자와 잉크 덩어리를 하나씩 짝지을 수 있을 때(공백 뺀 글자 수 = 덩어리 수)만 재 본다. 못 재면 그대로 둔다
+    """
+    text = rec.get("text") or ""
+    targets = [i for i in range(1, len(text)) if text[i] in _SAME_SHAPE_LOWER and text[i - 1].isupper()]
+    if not targets or img.shape[0] < 8:
+        return rec
+    chars = [i for i, ch in enumerate(text) if not ch.isspace()]
+    ink, groups = _ink_groups(img)
+    if len(groups) != len(chars):
+        return rec
+    where = dict(zip(chars, groups))
+
+    def height(i):
+        a, b = where[i]
+        rows = np.where(ink[:, a:b].any(axis=1))[0]
+        return rows.max() - rows.min() + 1
+
+    out = list(text)
+    for i in targets:
+        if i in where and i - 1 in where and height(i) >= CASE_SAME_HEIGHT * height(i - 1):
+            out[i] = text[i].upper()
+    fixed = "".join(out)
+    return rec if fixed == text else {**rec, "text": fixed, "case_fixed_from": text}
+
+
 def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     """
     crop 이미지에서 글자 줄을 찾고 인식한다.
@@ -244,6 +353,12 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
         sort_boxes.append(_level_sort_box(p, ref or 0.0, center))
         any_tilted = any_tilted or tilted is not None
     recs = read_either_way(ctx, images)
+    # 줄 맨 앞 로고 빼기·대소문자 높이 보정은 줄 그림 그대로 읽은 결과에만 (돌려 읽은 줄은 그림과 글자 방향이 달라 재면 안 된다)
+    recs = [
+        rec if rec.get("rotated") or rec.get("flipped")
+        else _fix_same_shape_case(img, _drop_leading_graphic(ctx, img, rec))
+        for img, rec in zip(images, recs)
+    ]
     # 기운 줄이 있으면(사진 전체가 기울었거나, 페이지를 편 뒤에도 줄마다 기울기가 남았으면) 감싸는 직사각형이 위아래로 커져
     # 윗줄·아랫줄이 한 행으로 묶인다 → 줄 가운데와 길이·두께로 만든 sort_box 로 읽기 순서를 정한다. 반듯한 문서는 예전 그대로
     use_level = ref is not None or any_tilted
