@@ -179,6 +179,8 @@ def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
     again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], k)) for i, k in jobs], ctx.language)
     recs = list(recs)
     for (i, k), r in zip(jobs, again):
+        if k != 2 and len(_MEANINGFUL_RE.findall(r.get("text") or "")) < 2:
+            continue  # 세워 읽은 결과가 한 글자면 믿지 않는다 (큰 글자 "더" 를 세워 읽어 "E"(0.89)가 나왔다)
         if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
             recs[i] = {**r, "flipped": True} if k == 2 else {**r, "rotated": k * 90}
     return recs

@@ -223,7 +223,13 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
     h, w = page_rgb.shape[:2]
     # 세로로 긴 상자(높이 > 폭 × 1.5)는 세로 글줄이라 보지 않는다. 눕히지 않고 읽으면 엉뚱한 한두 글자가 나와 아이콘으로 오인됐다
     # (실제 사례: 라면 포장지 세로 표시사항 "·신고번호…", "·제품명…" 두 줄이 아이콘으로 빠져 블록에서 사라졌다)
-    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1]) and b[3] - b[1] <= 1.5 * (b[2] - b[0])]
+    # 글줄 굵기(가로 글은 높이, 세로 글은 폭) 가운데값의 2.5배 넘게 큰 상자도 아이콘으로 보지 않는다. 크게 꾸민 글자다
+    # (실제 사례: 포장지 맨 위의 큰 글자 "더"(높이 270)가 "C" 로 읽혀 아이콘으로 빠졌다.
+    #  휴대폰 화면의 홈·검색 아이콘은 글자 높이의 1.7배쯤이라 여전히 아이콘으로 빠진다)
+    thick = sorted(min(b[2] - b[0], b[3] - b[1]) for b in boxes)
+    big = 2.5 * thick[len(thick) // 2] if len(thick) >= 3 else float("inf")
+    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1]) and b[3] - b[1] <= 1.5 * (b[2] - b[0])
+             and b[3] - b[1] < big]
     if not short or not hasattr(engines, "recognize"):
         return boxes
     crops = [page_rgb[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for b in short]
@@ -318,10 +324,11 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         # 작은 글자로 버려졌다 (실제 사례: 1206×2622 쇼핑앱 캡처). 가로로 긴 영상 화면은 예전과 같다(짧은 변 = 높이)
         min_h = min(page_rgb.shape[:2]) * min_height_ratio
         tall = [b for b in loose if b[3] - b[1] >= min_h]
-        groups = [g for g in _group_boxes(loose, 0.6, hgap_ratio=1.0) if any(_inside(b, g) for b in tall)]
+        # 단 사이 틈에서 잘린 상자도 있어서, 가운데 점 대신 겹치는지로 본다
+        groups = [g for g in _group_loose(loose, blocks)
+                  if any(min(b[2], g[2]) > max(b[0], g[0]) and min(b[3], g[3]) - max(b[1], g[1]) >= min_h for b in tall)]
     else:
-        groups = _group_boxes(loose, 0.6, hgap_ratio=1.0)
-    groups = _split_at_columns(groups, loose, blocks)
+        groups = _group_loose(loose, blocks)
     if page_rgb is not None:
         groups = [t for g in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
     groups = [g for g in groups if not _extend_neighbor_block(g, loose, blocks, detected)]
@@ -332,35 +339,36 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
     ]
 
 
-def _split_at_columns(groups: list[list[float]], boxes: list[list[float]], blocks: list[dict]) -> list[list[float]]:
+def _column_cuts(blocks: list[dict]) -> list[float]:
+    """레이아웃 모델이 찾은 블록들이 세로 틈으로 여러 단(열)으로 나뉘면, 단 사이 틈의 가운데 x 좌표들."""
+    cols = _split_by_gap([b for b in blocks if b["type"] not in ("header", "footer")], 0)
+    return [(max(x["bbox"][2] for x in a) + min(x["bbox"][0] for x in b)) / 2 for a, b in zip(cols, cols[1:])]
+
+
+def _group_loose(boxes: list[list[float]], blocks: list[dict]) -> list[list[float]]:
     """
-    레이아웃 모델이 찾은 블록들이 세로 틈으로 여러 단(열)으로 나뉘면, 그 틈을 가로지르는 글 묶음을 단마다 나눈다.
-    (실제 사례: 라면 스틱 포장지 두 개를 나란히 찍은 사진 — 로고·제목·표시사항은 스틱마다 따로 잡혔는데,
-     맨 위 "롱~스틱" 두 개가 글자 사이 틈이 가까워 한 블록으로 묶였다)
-    글자 상자 하나가 틈에 걸쳐 있으면(한 줄이 두 단을 가로지름) 나누지 않는다.
+    블록 밖 글줄을 글 묶음으로 묶는다. 묶기 전에 나눠 둔다:
+      - 단(열)마다: 레이아웃 모델의 블록들이 세로 틈으로 여러 단으로 나뉘면 그 틈을 넘어 묶지 않는다.
+        틈에 걸친 상자는 틈에서 잘라 양쪽 단에 나눠 넣는다
+        (실제 사례: 라면 스틱 포장지 두 개를 나란히 찍은 사진 — 로고·제목·표시사항은 스틱마다 따로 잡혔는데,
+         맨 위·맨 아래 "롱~스틱" 이 두 스틱에 걸쳐 한 블록으로 묶였다)
+      - 글 방향마다: 세로 글줄(높이 > 폭 × 2.5)과 가로 글줄은 따로 묶는다 (큰 글자 한두 개는 세로로 길어도 가로 쪽에 둔다)
+        (같은 사진에서 세로로 인쇄된 표시사항 두 줄이 그 아래 가로 글씨 "롱~스틱" 과 한 덩어리가 됐다)
     """
-    cols = _split_by_gap([b for b in blocks if b["type"] != "header" and b["type"] != "footer"], 0)
-    if len(cols) < 2:
-        return groups
-    cuts = []
-    for a, b in zip(cols, cols[1:]):
-        left, right = max(x["bbox"][2] for x in a), min(x["bbox"][0] for x in b)
-        cuts.append((left + right) / 2)
+    cuts = _column_cuts(blocks)
+    edges = [-float("inf")] + cuts + [float("inf")]
     out = []
-    for g in groups:
-        members = [b for b in boxes if _inside(b, g)]
-        parts: dict[int, list[list[float]]] = {}
-        crossing = False
-        for b in members:
-            side = sum(1 for c in cuts if (b[0] + b[2]) / 2 > c)
-            if any(b[0] < c < b[2] for c in cuts):
-                crossing = True
-            parts.setdefault(side, []).append(b)
-        if crossing or len(parts) < 2:
-            out.append(g)
-            continue
-        for ms in parts.values():
-            out.append([min(b[0] for b in ms), min(b[1] for b in ms), max(b[2] for b in ms), max(b[3] for b in ms)])
+    for lo, hi in zip(edges, edges[1:]):
+        col = []
+        for b in boxes:
+            piece = [max(b[0], lo), b[1], min(b[2], hi), b[3]]
+            # 틈에 걸친 상자는 단마다 잘라 넣는다 (걸친 부분이 글자 굵기 절반보다 좁으면 버린다)
+            if piece[2] - piece[0] >= 0.5 * min(b[2] - b[0], b[3] - b[1]):
+                col.append(piece if piece != b else b)
+        for vertical in (False, True):
+            part = [b for b in col if (b[3] - b[1] > 2.5 * (b[2] - b[0])) == vertical]
+            for g in _group_boxes(part, 0.6, hgap_ratio=1.0):
+                out.append([max(g[0], lo), g[1], min(g[2], hi), g[3]])
     return out
 
 
