@@ -105,6 +105,7 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     crop 이미지에서 글자 줄을 찾고 인식한다.
     돌려주는 값: [{"text", "confidence", "lang", "box"(crop 기준), "candidates"}] — 읽기 순서로 정렬됨
     글줄이 비스듬히 기운 사진(1° 넘게)이면 줄마다 바로 세워 읽고, 기운 방향을 기준으로 행을 나눈다.
+    블록 전체는 바르더라도 기울거나 세로로 선 줄은 그 줄만 바로 세워 읽고, 잘 안 읽힌 줄은 180° 뒤집어 한 번 더 읽는다.
     (실제 사례: 37° 기운 휴대폰 화면 사진 — 수평 상자로는 여러 줄이 한 행으로 겹쳐 "그림 속 글자" 가 한 덩어리로 나왔다)
     """
     polys = None
@@ -126,10 +127,15 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
         x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), min(w, int(round(x2))), min(h, int(round(y2)))
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue
-        images.append(rotate_crop(crop, polys[i]) if tilted else crop[y1:y2, x1:x2])
+        # 블록 전체가 기울지 않았어도, 이 줄 하나가 기울었거나 세로로 서 있으면 이 줄만 바로 세워 읽는다
+        # (실제 사례: 라면 포장지 사진 — 세로로 인쇄된 제목 "더 맛있게 매워진! 진라면 매운맛" 은 블록에 줄이 하나뿐이라
+        #  기울기를 못 정해 세로로 긴 그림 그대로 읽혔다 → "2"(0.31))
+        own = line_angle(polys[i]) if polys else None
+        upright = tilted or (own is not None and abs(own) > 1)
+        images.append(rotate_crop(crop, polys[i]) if upright else crop[y1:y2, x1:x2])
         kept.append([x1, y1, x2, y2])
         kept_polys.append(polys[i] if polys else None)
-    recs = ctx.engines.recognize(images, ctx.language)
+    recs = read_either_way(ctx, images)
     lines = [clean_line({**rec, "box": box}) for rec, box in zip(recs, kept)]
     if not tilted:
         return sort_lines(drop_duplicate_lines(lines))
@@ -137,6 +143,40 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
         line["poly"] = [[round(x, 1), round(y, 1)] for x, y in poly]
         line["_rot_box"] = _rotated_box(poly, angle)
     return sort_tilted_lines(drop_duplicate_lines(lines))
+
+
+def line_angle(poly) -> float | None:
+    """글줄 사각형 하나의 기울기(도, -90~90). 정사각형에 가까워(글자 한두 개) 방향을 알 수 없으면 None. 세로 줄은 ±90."""
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+    if len(pts) < 4:
+        return None
+    edges = np.roll(pts, -1, axis=0) - pts
+    lengths = np.linalg.norm(edges, axis=1)
+    k = int(np.argmax(lengths))
+    if lengths[k] < 2 * max(float(np.min(lengths)), 1.0):
+        return None
+    dx, dy = edges[k]
+    return (float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90
+
+
+def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
+    """
+    줄 이미지를 읽고, 기준 점수(OCR_CONFIDENCE_THRESHOLD)에 못 미친 줄만 180° 뒤집어 한 번 더 읽어 더 자신 있는 쪽을 쓴다.
+    (실제 사례: 라면 포장지 아래쪽에 거꾸로 인쇄된 "더 2.5 길어진" 이 "C", "Cl" 조각으로 읽혔다)
+    잘 읽힌 줄은 다시 읽지 않으므로 보통 문서는 시간이 늘지 않는다. 뒤집어 읽은 줄에는 "flipped": True 를 남긴다.
+    """
+    recs = ctx.engines.recognize(images, ctx.language)
+    settings = getattr(ctx, "settings", None)
+    threshold = getattr(settings, "OCR_CONFIDENCE_THRESHOLD", 0.8)
+    retry = [i for i, r in enumerate(recs) if (r.get("confidence") or 0) < threshold and images[i].size > 0]
+    if not retry:
+        return recs
+    again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], 2)) for i in retry], ctx.language)
+    recs = list(recs)
+    for i, r in zip(retry, again):
+        if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
+            recs[i] = {**r, "flipped": True}
+    return recs
 
 
 def text_angle(polys: list) -> float:
@@ -305,6 +345,17 @@ def join_lines(lines: list[dict]) -> str:
     return "\n".join(" ".join(t for t in parts if t) for _, parts in sorted(rows.items())).strip()
 
 
+_MEANINGFUL_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
+
+
+def _is_noise_piece(text: str) -> bool:
+    """한글·숫자 없이 기호나 영문 1~2글자뿐인 조각인지."""
+    t = re.sub(r"\s", "", text or "")
+    if re.search(r"[0-9\uac00-\ud7a3\u3131-\u318e]", t):
+        return False
+    return len(_MEANINGFUL_RE.findall(t)) <= 2 and len(t) <= 3
+
+
 def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
     """
     여러 줄의 confidence 를 블록 하나의 점수로 합친다.
@@ -317,7 +368,12 @@ def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
         return None
     if mode == "min":
         nonempty = [l for l in scored if l["text"].strip()] or scored
-        return round(min(l["confidence"] for l in nonempty), 4)
+        # 한글·숫자 없이 기호나 영문 1~2글자뿐인 조각("°", "C")은, 제대로 된 다른 줄이 있으면 점수에서 뺀다.
+        # 그림·무늬를 글자로 잡은 잡음이라 블록 전체를 실패로 만들 근거가 못 된다
+        # (실제 사례: 라면 포장지 표시사항 5줄을 0.85~1.0 으로 읽었는데 사이에 낀 "°"(0.27) 때문에 블록 전체가 실패했다).
+        # 숫자가 든 조각은 값일 수 있어 그대로 센다. 글자는 지우지 않고 결과에 남는다 ([규칙 2])
+        real = [l for l in nonempty if not _is_noise_piece(l["text"])]
+        return round(min(l["confidence"] for l in (real or nonempty)), 4)
     total = sum(len(l["text"]) for l in scored)
     if total == 0:
         return 0.0
