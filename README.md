@@ -38,6 +38,7 @@
                 │           → blocks/{block_id}.png, results/{block_id}.json                 │
                 │ 3단계     order 순서로 합치기 → output/result.txt|md → extracted_texts      │
                 │           + 청킹 → output/chunks.json → text_chunks                       │
+                │           + 표 줄 기록 → output/table_rows.json → table_rows              │
                 └──────────────────────────────────────────────────────────────────────────┘
        API 서버(메인 프로세스)가 시간을 재다가 PROCESS_TIMEOUT_SEC 를 넘으면 워커를 강제 종료(kill)
 ```
@@ -85,11 +86,15 @@ extracted_texts (id PK, file_id, file_name, extracted_text, created_at)
 
 uploaded_files 1 ── 0..N text_chunks (id PK, file_id, chunk_index, kind, text, char_count,
                                       overlap_chars, page_start, page_end, block_ids, created_at)
+
+uploaded_files 1 ── 0..N table_rows (id PK, file_id, record_index, block_id, page, source, row_index,
+                                     title, columns, data(JSON), failed_cells, text, created_at)
 ```
 
 - 업로드 검사 통과 → `uploaded_files` 1행. 3단계 완료 → `extracted_texts` 1행 (retry/수정 시 **같은 행 갱신**).
 - 파일 전체 실패(시간 초과·손상 등) → `extracted_texts` 에 저장하지 않음 (실패 사유는 status API·로그).
 - 3단계 완료 → `text_chunks` 에 청크 N행 (retry/수정 시 그 파일의 청크를 **통째로 다시 만듦**). 실패 파일은 청크도 없음.
+- 3단계 완료 → `table_rows` 에 표 줄 기록 N행 (청크와 같이 통째로 다시 만듦). 아래 "표 줄 기록" 참고.
 - 같은 이름의 파일이 여러 번 올라와도 `file_id` 로 연결되므로 섞이지 않습니다.
 - 프로세스마다 연결을 따로 열고, WAL 모드를 켭니다. SQL 값은 모두 `?` 자리표시자로 넣습니다.
 
@@ -121,6 +126,7 @@ backend/
       process.py          2단계 실행 (블록 하나 / 전체)
       merge.py            3단계: 합치기 (.txt/.md) + DB 저장
       chunking.py         3단계: 합친 결과를 검색·RAG 용 청크로 나누기 (→ chunks.json, text_chunks)
+      table_rows.py       3단계: 표를 줄 하나 = 기록 하나로 나누기 (→ table_rows.json, table_rows)
       runner.py           단계 순서·로그·실패 기록, retry, 수정 반영
       worker.py           워커 프로세스, 시간 제한, 강제 종료/재시작
       status.py storage.py errors.py
@@ -209,11 +215,27 @@ copy .env.example .env
 나누는 규칙
 1. 블록을 order 순서로 담다가 크기를 넘으면 새 청크 (블록·문장 중간에서 끊지 않음). 긴 블록만 문장 → 글자 순으로 자름
 2. 제목은 다음 블록과 붙임 (제목만 있는 청크를 만들지 않음)
-3. 표는 **중간에서 자르지 않고 통째로** 앞뒤 본문과 같은 청크에 담음 (소제목 "2. 학력사항"과 학력 표가 같이 있어야 검색됨). 청크 하나보다 큰 표만 따로 행 단위로 나눔. 청크 `kind` 는 `text`·`table`·`mixed`(본문+표). **열이 1개인 표는 본문으로 취급** (HWP 는 본문을 칸 하나짜리 표에 넣는 경우가 많음)
+3. 표는 **중간에서 자르지 않고 통째로** 앞뒤 본문과 같은 청크에 담음 (소제목 "2. 학력사항"과 학력 표가 같이 있어야 검색됨). 청크 하나보다 큰 표만 따로 행 단위로 나누고, **뒤 조각마다 머리 행(열 이름)을 다시 붙임**. 청크 `kind` 는 `text`·`table`·`mixed`(본문+표). **열이 1개인 표는 본문으로 취급** (HWP 는 본문을 칸 하나짜리 표에 넣는 경우가 많음)
 4. 그림만 있는 블록은 뺌. `[추출 실패: ...]` 표시와 사용자 수정은 .txt 결과와 똑같이 들어감
 5. 청크마다 `page_start`·`page_end`·`block_ids` → 원문 위치를 찾아갈 수 있음
 
 `app/assist/core.py` 의 `chunk_texts` 는 LLM 에 잠깐 나눠 보내는 용도이고, 이 청킹은 결과로 **저장**하는 것입니다.
+
+### 표 줄 기록 (표를 줄 단위 JSON 으로)
+
+3단계에서 표를 **"줄 하나 = 기록 하나"** 로 바꿔 `storage/{doc_id}/output/table_rows.json` 과 DB `table_rows` 에 저장합니다 (`backend/app/pipeline/table_rows.py`). `GET /api/documents/{doc_id}/table-rows` 로 받을 수 있습니다.
+청크는 표를 글자로 통째로 담기 때문에, 값 하나를 정확히 꺼내 쓰거나 열 이름과 함께 검색할 때는 이 기록을 씁니다.
+
+```json
+{"block_id": "p1-b006", "page": 1, "source": "그래프", "row": 1, "title": null,
+ "columns": ["구분", "계열1", "계열2"], "values": {"구분": "MBC", "계열1": "26.2", "계열2": "50.0"},
+ "failed_cells": 0, "text": "MBC — 계열1: 26.2, 계열2: 50.0"}
+```
+
+- 대상: 표 블록, 그래프 값 표(그림 블록), 표 안의 작은 표(`source` = `"r2c3 표1"`). 블록 전체를 글로 고친 표, 실패한 표, 열 1개 표는 뺌
+- 값은 칸 글자 그대로 (숫자로 바꾸지 않음). 사용자 수정·`[추출 실패: ...]`·`(?)` 표시는 .txt 결과와 똑같음
+- 열 이름은 짐작하지 않음: 머리 행이 없으면 `열1, 열2 …`, 이름 칸이 비었거나 실패면 `열N`, 같은 이름은 `이름 (2)`. 그래프 범례를 못 읽은 `계열1` 도 그대로 (화면 [수정] 으로 고치면 반영)
+- 위아래로 합쳐진 칸은 아래 줄에도 같은 값을 채움. 맨 윗줄이 표 전체 폭 칸 하나("변경 전")면 표 제목으로 봄
 
 ### AI 도우미 (Ollama, 선택)
 
@@ -336,7 +358,7 @@ npm run dev
 | POST | `/api/documents` | 파일 1개 + `language`(auto/ko/en) → `doc_id` (202, 처리는 백그라운드) |
 | GET | `/api/documents?file_name=&date_from=&date_to=&page=1&size=20` | 변환 결과 게시판 목록. 파일명은 부분 일치(LIKE), 날짜는 업로드일 기간(YYYY-MM-DD, 양 끝 포함) |
 | GET | `/api/documents/{doc_id}/text` | DB(extracted_texts)에 저장된 변환 텍스트 (게시판 상세보기) |
-| DELETE | `/api/documents/{doc_id}` | 문서 완전 삭제: DB 기록(uploaded_files·extracted_texts·text_chunks) + `storage/{doc_id}/` 폴더. 변환 중·AI 도우미 작업 중이면 409. 로그는 남김 |
+| DELETE | `/api/documents/{doc_id}` | 문서 완전 삭제: DB 기록(uploaded_files·extracted_texts·text_chunks·table_rows) + `storage/{doc_id}/` 폴더. 변환 중·AI 도우미 작업 중이면 409. 로그는 남김 |
 | POST | `/api/documents/delete` | 여러 문서 한 번에 삭제 (`{"doc_ids": [...]}`, 최대 100개). 변환 중·AI 도우미 작업 중인 문서는 건너뛰고 `{"deleted", "skipped", "not_found"}` 로 알려 줌 |
 | GET | `/api/documents/{doc_id}/status` | `queued/analyzing/processing/merging/done/failed`, 진행률, 실패 사유 |
 | GET | `/api/documents/{doc_id}/structure` | structure.json |
@@ -347,6 +369,7 @@ npm run dev
 | GET | `/api/documents/{doc_id}/pages/{page}/image` | 원본 페이지 이미지 |
 | GET | `/api/documents/{doc_id}/result?format=txt\|md\|pdf\|pptx&page_separator=true&debug=false` | 최종 결과. pdf·pptx 는 파일로 (아래 "PDF·PPT 내보내기") |
 | GET | `/api/documents/{doc_id}/chunks` | 검색·RAG 용 청크 목록 (`text_chunks`, 위 "청킹") |
+| GET | `/api/documents/{doc_id}/table-rows` | 표를 줄 단위로 나눈 기록 (`table_rows`, 위 "표 줄 기록") |
 | GET | `/api/assist/status` | Ollama 연결·모델 설치 여부 |
 | GET | `/api/documents/{doc_id}/assist` | 요약·교정 제안 결과와 진행 상태 |
 | POST | `/api/documents/{doc_id}/assist/summary` · `/assist/corrections` | 요약 / 교정 제안 시작 (202, 백그라운드) |
@@ -377,6 +400,7 @@ python -m pytest -m "not models"    # 실제 모델 없이 빠르게 (약 1분)
 | `test_rules.py` | 규칙 1~4 (retry 후 번호 불변, 낮은 confidence → 추출 실패, bbox null, .env/.gitignore) |
 | `test_runtime.py` | health not_ready→ready, 모델 한 번만 로딩, **시간 초과 시 실제 중단 + 다음 파일 정상**, 워커 비정상 종료, 손상 파일, 로그 형식·traceback, **워커 2개면 두 파일 동시 처리** |
 | `test_chunking.py` | 청크 크기·오버랩, 순서·누락 없음, 제목 붙이기, 작은 표는 소제목과 함께·표는 안 잘림·큰 표만 행 단위 분리, 열 1개 표 = 본문, 페이지 범위, 실패 표시 유지, 잘못된 설정 거절, chunks.json·DB·API, 수정 후 다시 만들기 |
+| `test_table_rows.py` | 표 → 줄 기록: 열 이름 붙이기, 합쳐진 칸 채우기, 이름 짐작 안 함(열N), 머리 행 없는 표, 실패·수정 칸, 뺄 표, 그래프 표·제목, 표 안의 표, 전체 폭 제목 줄, 큰 표 청크의 머리 행 반복, 파일·DB·API |
 | `test_board.py` | 게시판 목록(변환된 문서만, 최신순), 파일명 LIKE 부분 일치·특수문자, 업로드 날짜 기간(양 끝 포함), 잘못된 날짜, 페이지, 상세보기 |
 | `test_api_db.py` | 5MB 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
 

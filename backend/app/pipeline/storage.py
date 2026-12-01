@@ -12,6 +12,7 @@
     results/p1-b001.json    2단계: 블록 처리 결과
     output/result.txt|md    3단계: 합친 결과
     output/chunks.json      3단계: 합친 결과를 검색·RAG 용으로 나눈 청크 (DB text_chunks 에도 저장)
+    output/table_rows.json  3단계: 표를 "줄 하나 = 기록 하나" 로 바꾼 것 (DB table_rows 에도 저장)
     assist/summary.json     LLM 도우미: 요약 / assist/corrections.json 교정 제안 (app/assist)
 
 [왜 이렇게 나눴는지]
@@ -142,6 +143,11 @@ class DocStorage:
     def chunks_json(self) -> Path:
         """3단계: 검색·RAG 용 청크 목록 (app/pipeline/chunking.py). DB text_chunks 와 같은 내용."""
         return self.output_dir / "chunks.json"
+
+    @property
+    def table_rows_json(self) -> Path:
+        """3단계: 표 줄 기록 (app/pipeline/table_rows.py). DB table_rows 와 같은 내용."""
+        return self.output_dir / "table_rows.json"
 
     def assist_json(self, kind: str) -> Path:
         """LLM 도우미 결과 파일. kind 는 summary | corrections 만 (경로 조작 방지)."""
