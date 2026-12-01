@@ -1084,7 +1084,7 @@ button.danger:hover:not(:disabled) {
 
 /* ---------- 문서 작업 화면 다듬기 ---------- */
 :root {
-  --bg: #f4f6fa;
+  --bg: #ffffff;
   --card: #ffffff;
   --line: #e2e7f0;
   --text: #172033;
@@ -1097,9 +1097,8 @@ button.danger:hover:not(:disabled) {
 
 body {
   min-width: 320px;
-  background:
-    radial-gradient(ellipse at 10% 0%, rgba(49, 88, 213, 0.06), transparent 34rem),
-    var(--bg);
+  /* 배경은 화면 전체를 흰색 한 가지로 (회색 바탕 + 흰 카드로 나뉘어 보이지 않게) */
+  background: #ffffff;
   color: var(--text);
   line-height: 1.55;
 }
