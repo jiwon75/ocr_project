@@ -9,7 +9,8 @@
      같은 줄의 항목들이 막대 위 숫자를 같은 개수씩 가지고, 숫자와 항목 이름 사이에 막대(배경과 다른 색 기둥)가
      이어져 있어야 묶음으로 본다. 묶음마다 블록 하나, 표 한 행 (| 구분 | 범례1 | 범례2 | … |)
   3) 범례: 묶음의 값 개수와 이름 수가 맞는 글자 줄. 붙어 읽힌 이름("보통이다높다")은 다른 이름의 끝 글자("다")에서 나눈다.
-     못 맞추면 "계열1, 계열2 …" 로 둔다
+     이름이 한 덩어리로 붙어 읽혀("매우낮다낮다보통이다") 못 찾으면, 막대 색과 같은 색 네모가 늘어선 줄을 범례로 보고
+     네모 순서로 이름을 짝짓는다 (_legend_by_color). 그래도 못 맞추면 "계열1, 계열2 …" 로 둔다
   4) 원그래프: 막대에 안 들어간 숫자 중 서로 가까운 것끼리 묶어 합이 100(±1.5)이면 원그래프.
      숫자마다 바로 위(또는 왼쪽)에 붙은 글자를 항목 이름으로 짝짓는다. 가운데 "100%" 는 값이 아니다.
      원그래프 바로 위의 긴 글자 줄은 표 제목(질문)으로 둔다
@@ -201,6 +202,112 @@ def _legend(tokens, n_series, used):
         names = _split_merged(clean, n_series)
         if len(names) == n_series:
             return names, row
+    return None, []
+
+
+# ---------------------------------------------------------------------
+# 색으로 범례 찾기 — 위 _legend 가 못 찾았을 때만 쓴다
+# ---------------------------------------------------------------------
+# 실제 사례(공영방송 설문 그림): 범례가 "매우낮다낮다보통이다놓다매우높다" 한 덩어리로 읽혀 _legend 가 범례로 못 봤다
+# (이름이 2개 이상 따로 읽혀야 범례로 본다). 이름 수만 맞춰 아무 글자 줄이나 범례로 보면 틀린 줄을 고를 수 있으므로,
+# "막대 색과 같은 색 네모가 늘어선 줄" 만 범례로 본다. 색 네모의 왼쪽→오른쪽 순서로 어느 이름이 어느 막대인지도 확인한다.
+
+_COLOR_TOL = 45  # 막대 색과 범례 네모 색의 차이 허용치 (RGB 한 채널 기준). JPG 압축으로 같은 색도 30 정도 달라진다
+
+
+def _bar_color(img, bg, num, cat, lh):
+    """숫자 아래 막대의 색 (배경과 다른 픽셀의 가운데 값). 막대가 짧으면(0 이나 아주 작은 값) None."""
+    top, bottom = int(num["box"][3]) + 2, int(cat["box"][1]) - 2
+    if bottom - top < 1.5 * lh:
+        return None
+    w = num["box"][2] - num["box"][0]
+    x0, x1 = int(num["box"][0] + 0.3 * w), int(num["box"][2] - 0.3 * w)
+    if x1 <= x0:
+        return None
+    px = img[top:bottom, x0:x1, :3].reshape(-1, 3).astype(int)
+    px = px[np.abs(px - bg).max(axis=1) > 15]
+    return np.median(px, axis=0) if len(px) >= 6 else None
+
+
+def _series_colors(groups, img, bg, lh):
+    """계열(왼쪽에서 i 번째 막대)마다 색. 묶음마다 잰 색의 가운데 값이라 한 묶음에서 잘못 잰 색은 걸러진다. 막대가 모두 짧으면 None."""
+    out = []
+    for i in range(len(groups[0]["values"])):
+        cs = [c for g in groups if (c := _bar_color(img, bg, g["values"][i], g["category"], lh)) is not None]
+        out.append(np.median(cs, axis=0) if cs else None)
+    return out
+
+
+def _swatches(img, bg, colors, box, lh) -> dict[int, list[tuple[int, int]]]:
+    """글자 줄(box) 둘레에서 계열 색 네모 찾기. 돌려주는 값: {계열 번호: [(왼쪽 x, 오른쪽 x), …]}.
+    픽셀마다 배경·계열 색 중 가장 가까운 색으로 나누고, 그 색이 세로로 줄 높이의 35% 넘게 찬 열이
+    줄 높이의 0.3~2배 너비로 이어지면 네모 하나로 본다 (글자 획은 가늘거나 듬성듬성해서 걸리지 않는다)."""
+    y0, y1 = max(0, int(box[1]) - 2), int(box[3]) + 2
+    x0, x1 = max(0, int(box[0] - 2 * lh)), min(img.shape[1], int(box[2] + lh))
+    strip = img[y0:y1, x0:x1, :3].astype(int)
+    if strip.size == 0:
+        return {}
+    keys = [i for i, c in enumerate(colors) if c is not None]
+    dist = np.stack([np.abs(strip - bg).max(axis=2)] + [np.abs(strip - colors[i]).max(axis=2) for i in keys])
+    nearest, dmin = dist.argmin(axis=0), dist.min(axis=0)
+    out = {}
+    for k, i in enumerate(keys, start=1):
+        filled = list(((nearest == k) & (dmin <= _COLOR_TOL)).sum(axis=0) >= 0.35 * strip.shape[0]) + [False]
+        runs, start = [], None
+        for x, on in enumerate(filled):
+            if on and start is None:
+                start = x
+            elif not on and start is not None:
+                if 0.3 * lh <= x - start <= 2 * lh:
+                    runs.append((start + x0, x + x0))
+                start = None
+        out[i] = runs
+    return out
+
+
+def _legend_names(row, n):
+    """범례 줄의 글자 → 이름 n 개. 붙어 읽힌 이름은 _split_merged 로 나누고, 너무 잘게 읽혔으면 가까운 낱말끼리 붙인다.
+    설문 척도 이름("놓다" → 높다, "매우낮다" → 매우 낮다)은 원그래프와 같은 규칙(fix_survey_labels)으로 바로잡는다."""
+    parts = [p for t in row for p in t.get("parts", [t])]
+    words = []
+    for p in parts:
+        s = re.sub(r"^[^A-Za-z가-힣]+|[^A-Za-z가-힣)]+$", "", p["text"]).strip()
+        if _LETTER_RE.search(s):
+            words.append((s, p["box"]))
+    while len(words) > n:  # 가장 가까운 두 낱말을 붙인다 ("매우" + "낮다")
+        k = min(range(len(words) - 1), key=lambda j: words[j + 1][1][0] - words[j][1][2])
+        words[k:k + 2] = [(words[k][0] + " " + words[k + 1][0], [words[k][1][0], 0, words[k + 1][1][2], 0])]
+    names = _split_merged([w for w, _ in words], n)
+    if len(names) != n or not all(names):
+        return None
+    fixed = fix_survey_labels(names)
+    return [f or s for s, f in zip(names, fixed)]
+
+
+def _legend_by_color(tokens, groups, img, bg, lh, skip):
+    """
+    막대 색과 같은 색 네모가 늘어선 글자 줄을 범례로 본다. 돌려주는 값: (계열 순서대로 이름, 쓴 조각) 또는 (None, []).
+    - 계열 n 개 중 n-1 개 이상의 네모가 한 줄에 하나씩 있어야 한다 (흰 막대처럼 테두리만 있는 작은 네모는 못 찾을 수 있다)
+    - 네모 순서가 막대 순서와 같으면 이름을 그 순서대로 쓴다. 순서가 다르면 네모를 모두 찾았을 때만 네모 순서로 짝짓는다
+    - 못 맞추면 짐작하지 않고 None ([규칙 3]) → 지금처럼 "계열1, 계열2 …"
+    """
+    n = len(groups[0]["values"])
+    colors = _series_colors(groups, img, bg, lh)
+    if sum(c is not None for c in colors) < max(2, n - 1):
+        return None, []
+    for row in _rows([t for t in tokens if t["kind"] == "word" and id(t) not in skip]):
+        sw = _swatches(img, bg, colors, _union([t["box"] for t in row]), lh)
+        found = {i: runs[0] for i, runs in sw.items() if len(runs) == 1}
+        if len(found) < max(2, n - 1) or any(len(r) > 1 for r in sw.values()):
+            continue
+        names = _legend_names(row, n)
+        if names is None:
+            continue
+        order = sorted(found, key=lambda i: found[i][0])  # 네모 왼쪽→오른쪽 계열 번호
+        if order == sorted(order):
+            return names, row
+        if len(found) == n:
+            return [names[order.index(i)] for i in range(n)], row
     return None, []
 
 
@@ -429,6 +536,11 @@ def parse_infographic(lines: list[dict], img: np.ndarray | None, threshold: floa
     used = {id(g["category"]) for g in groups} | claimed
     n_series = len(groups[0]["values"]) if groups else 0
     names, legend_row = _legend(tokens, n_series, used) if groups else (None, [])
+    if names is None and groups and bg is not None:
+        # 원그래프 글자(조각 색이 범례 색과 비슷하다)는 범례 후보에서 뺀다
+        pie_ids = {id(t) for p in pies for t in p["numbers"] + p["title"] + p["centre"] + [w for ws, _ in p["items"] for w in ws]}
+        pie_ids |= {id(t["parent"]) for p in pies for ws, _ in p["items"] for t in ws if "parent" in t}
+        names, legend_row = _legend_by_color(tokens, groups, img, bg, lh, used | pie_ids)
     if names is None:
         names = [f"계열{i + 1}" for i in range(n_series)]
     parts = []

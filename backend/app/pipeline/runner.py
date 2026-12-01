@@ -12,11 +12,15 @@
 """
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 from app import db
 from app.config import Settings
 from app.logger import log_ctx, logger, stage_log
 from app.pipeline.errors import PipelineError, user_message
 from app.pipeline.chunking import write_chunks
+from app.pipeline.table_rows import write_records
 from app.pipeline.layout import run_layout
 from app.pipeline.merge import merge_outputs, save_to_db
 from app.pipeline.preprocess import preprocess
@@ -45,6 +49,7 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         update_status(storage, state="analyzing", stage="preprocess", progress={"done": 0, "total": 0}, error=None)
         with stage_log("preprocess", doc_id, name):
             prepared = preprocess(Path(job["file_path"]), job["file_type"], storage, settings)
+            _correct_page_orientations(prepared, storage, engines, name)
 
         stage = "layout"
         update_status(storage, stage="layout")
@@ -68,12 +73,14 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         with stage_log("merge", doc_id, name):
             text = merge_outputs(storage, settings)
             chunks = write_chunks(storage, settings)
-        logger.info(f"청크 {len(chunks)}개 생성", extra=log_ctx(doc_id, name, "merge"))
+            records = write_records(storage, settings)
+        logger.info(f"청크 {len(chunks)}개, 표 줄 기록 {len(records)}개 생성", extra=log_ctx(doc_id, name, "merge"))
 
         stage = "db"
         with stage_log("db", doc_id, name):
             save_to_db(settings, job["file_id"], name, text)
             db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
+            db.save_table_rows(settings.DB_PATH, job["file_id"], records)
 
         update_status(storage, state="done", stage="done", failed_blocks=failed)
     except PipelineError as e:
@@ -85,6 +92,36 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         _fail_document(settings, storage, job, stage, f"internal_error ({type(e).__name__})", user_message("internal_error"))
 
 
+def _correct_page_orientations(prepared: dict, storage: DocStorage, engines, file_name: str) -> None:
+    """OCR 레이아웃 분석 전에 스캔 페이지의 방향·기울기·검출 가능한 원근을 보정한다."""
+    correct = getattr(engines, "correct_page_orientation", None)
+    if not callable(correct) or prepared.get("kind") not in ("image", "pdf"):
+        return
+    for page in prepared.get("pages", []):
+        # 디지털 PDF는 원본 PDF 좌표로 글자를 가져오므로 픽셀만 회전하면 좌표가 맞지 않는다.
+        if prepared["kind"] == "pdf" and page.get("text_layer"):
+            continue
+        image_path = storage.page_image(page["page"])
+        with Image.open(image_path) as image:
+            rgb = np.asarray(image.convert("RGB"))
+        corrected, correction = correct(rgb)
+        page["orientation_correction"] = correction
+        changed = bool(
+            correction.get("right_angle_degrees")
+            or correction.get("skew_degrees")
+            or correction.get("perspective")
+        )
+        if not changed:
+            continue
+        result = Image.fromarray(corrected)
+        result.save(image_path)
+        page["width"], page["height"] = result.size
+        logger.info(
+            f"페이지 {page['page']} 방향 보정: {correction}",
+            extra=log_ctx(storage.doc_id, file_name, "preprocess"),
+        )
+
+
 def _fail_document(settings, storage: DocStorage, job: dict, stage: str, reason: str, message: str) -> None:
     """
     파일 전체 실패 처리.
@@ -94,6 +131,7 @@ def _fail_document(settings, storage: DocStorage, job: dict, stage: str, reason:
     mark_failed(storage, stage, reason, message)
     db.delete_extracted_texts(settings.DB_PATH, job["file_id"])
     db.delete_text_chunks(settings.DB_PATH, job["file_id"])
+    db.delete_table_rows(settings.DB_PATH, job["file_id"])
     logger.error(f"파일 처리 실패: {reason} — {message}", extra=log_ctx(job["doc_id"], job["file_name"], stage))
 
 
@@ -194,10 +232,12 @@ def apply_corrections(settings: Settings, job: dict, sids: list[int]) -> dict:
 
 
 def remerge(settings: Settings, storage: DocStorage, job: dict) -> None:
-    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크)을 갱신한다 (retry·수정 후)."""
+    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크 + 표 줄 기록)을 갱신한다 (retry·수정 후)."""
     with stage_log("merge", job["doc_id"], job["file_name"]):
         text = merge_outputs(storage, settings)
         chunks = write_chunks(storage, settings)
+        records = write_records(storage, settings)
     with stage_log("db", job["doc_id"], job["file_name"]):
         save_to_db(settings, job["file_id"], job["file_name"], text)
         db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
+        db.save_table_rows(settings.DB_PATH, job["file_id"], records)

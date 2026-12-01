@@ -15,6 +15,7 @@
   GET   /api/documents/{doc_id}/pages/{page}/image  원본 페이지 이미지
   GET   /api/documents/{doc_id}/result?format=txt|md|pdf|pptx&page_separator=&debug=
   GET   /api/documents/{doc_id}/chunks              검색·RAG 용 청크 목록 (DB text_chunks)
+  GET   /api/documents/{doc_id}/table-rows          표를 줄 단위로 나눈 기록 (DB table_rows)
 
 [왜 이렇게 나눴는지]
 API 함수는 "요청이 올바른지 검사하고, pipeline 의 함수를 부르고, 응답을 만드는 것"만 한다.
@@ -252,7 +253,7 @@ def delete_documents(request: Request, body: DeleteDocumentsRequest):
 def delete_document(request: Request, doc_id: str):
     """
     문서를 완전히 지운다 (게시판 상세 화면의 [삭제]). 되돌릴 수 없다.
-    - DB: uploaded_files · extracted_texts · text_chunks 의 이 문서 기록
+    - DB: uploaded_files · extracted_texts · text_chunks · table_rows 의 이 문서 기록
     - 파일: storage/{doc_id}/ 폴더 전체 (원본, 페이지·블록 이미지, 블록 결과, AI 도우미 결과, 다운로드 파일)
     - 로그(logs/app.log)는 남긴다. 언제 무엇을 처리·삭제했는지 기록이 필요하기 때문
     처리 중(대기·변환)이거나 AI 도우미가 도는 중이면 409 로 거절한다.
@@ -423,6 +424,26 @@ def get_chunks(request: Request, doc_id: str):
         "count": len(chunks),
         "chunks": chunks,
     }
+
+
+@router.get("/{doc_id}/table-rows")
+def get_table_rows(request: Request, doc_id: str):
+    """
+    표를 "줄 하나 = 기록 하나" 로 나눈 목록 (app/pipeline/table_rows.py). DB table_rows 에 저장된 것을 그대로 돌려준다.
+    기록마다 열 이름 → 칸 글자(values)가 붙어 있고, block_id 로 원래 표 블록을 찾아갈 수 있다.
+    """
+    settings = request.app.state.settings
+    storage = _storage(request, doc_id)
+    if (read_status(storage) or {}).get("state") != "done":
+        raise HTTPException(409, "아직 처리가 끝나지 않았거나 실패한 문서입니다.")
+    row = _file_row(request, doc_id)
+    records = [
+        {"record_index": r["record_index"], "block_id": r["block_id"], "page": r["page"], "source": r["source"],
+         "row": r["row_index"], "title": r["title"], "columns": r["columns"], "values": r["data"],
+         "failed_cells": r["failed_cells"], "text": r["text"]}
+        for r in db.get_table_rows(settings.DB_PATH, row["id"])
+    ]
+    return {"doc_id": doc_id, "file_name": row["file_name"], "count": len(records), "records": records}
 
 
 # ---------------------------------------------------------------------
