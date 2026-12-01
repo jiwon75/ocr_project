@@ -782,3 +782,137 @@ def test_pie_legend_to_table_name_value_labels():
         0: ["항목", "비율"], 1: ["지하철", "38.5"], 2: ["버스", "27.1"], 3: ["자가용", "22.4"], 4: ["자전거", "6.8"], 5: ["도보", "5.2"]}
     lines[4] = L("도보5.%", 310)  # OCR 이 숫자 하나를 빠뜨림 → 합 94.8
     assert pie_legend_to_table(lines, 0.8) is None
+
+
+def test_chart_to_table_uneven_grouped_bars_by_color():
+    """
+    실제 사례(모델 테스트6.pdf 14쪽 민간 AI 투자액): 생성형 AI 투자액이 2019년부터만 있어 연도마다 막대 수가 달라 표를 못 만들었다.
+    막대 색 ↔ 범례 네모 색으로 계열을 정하고, 그 계열 막대가 없는 칸은 빈칸(자료 없음), 막대는 있는데 숫자가 없으면 실패 칸.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    dark, light = (69, 116, 196), (160, 194, 230)
+    img = np.full((320, 520, 3), 255, np.uint8)
+    lines = []
+    for i, (year, a, b) in enumerate([("2018", "43.1", None), ("2019", "58.2", "0.8"), ("2020", "73.8", "nolabel")]):
+        x = 80 + i * 150
+        img[100:240, x - 30:x - 6] = dark
+        lines.append({"text": a, "confidence": 0.99, "box": [x - 34, 75, x - 2, 95]})
+        if b:
+            img[200:240, x + 6:x + 30] = light
+            if b != "nolabel":
+                lines.append({"text": b, "confidence": 0.99, "box": [x + 2, 175, x + 34, 195]})
+        lines.append({"text": year, "confidence": 0.99, "box": [x - 20, 250, x + 20, 270]})
+    img[290:300, 100:110] = dark
+    img[290:300, 300:310] = light  # 범례 네모 (글자 상자 앞부분 안쪽)
+    lines += [{"text": "AI분야투자액", "confidence": 0.99, "box": [95, 283, 200, 305]},
+              {"text": "생성형AI투자액", "confidence": 0.99, "box": [295, 283, 420, 305]}]
+    t = chart_to_table(sort_lines(lines), 0.8, img)
+    rows = {}
+    for c in t["cells"]:
+        rows.setdefault(c["row"], []).append({"failed": "X", "empty": "-"}.get(c["status"], c["text"]))
+    assert rows == {0: ["구분", "AI분야투자액", "생성형AI투자액"], 1: ["2018", "43.1", "-"], 2: ["2019", "58.2", "0.8"],
+                    3: ["2020", "73.8", "X"]}
+
+
+def test_hbar_grouped_to_table_multiline_names_and_missing_bars():
+    """
+    실제 사례(모델 테스트6.pdf 23쪽 AI 인식 설문): 가로 묶은 막대, 이름이 여러 줄, 범례는 연도("■2024"),
+    일부 항목은 막대가 빠졌다. 계열은 막대 색, 항목은 계열 순서가 처음으로 돌아갈 때 나눈다. 막대가 없는 칸은 빈칸.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import hbar_grouped_to_table
+
+    blue, pink = (30, 121, 192), (240, 180, 254)
+    img = np.full((300, 700, 3), 255, np.uint8)
+    lines = [{"text": "2024", "confidence": 0.99, "box": [600, 240, 660, 262]},
+             {"text": "2023", "confidence": 0.99, "box": [600, 266, 660, 288]}]
+    img[246:256, 604:614] = blue
+    img[272:282, 604:614] = pink  # 범례 네모 (글자 상자 안쪽)
+    groups = [(["I have a good", "understanding"], [("67%", blue, 400), ("64%", pink, 380)]),
+              (["I trust people"], [("45%", blue, 300)])]
+    y = 20
+    for names, bars in groups:
+        top = y
+        for text, color, length in bars:
+            img[y:y + 16, 200:200 + length] = color
+            lines.append({"text": text, "confidence": 0.99, "box": [205 + length, y - 2, 245 + length, y + 18]})
+            y += 22
+        for k, n in enumerate(names):
+            lines.append({"text": n, "confidence": 0.99, "box": [40, top + k * 20, 190, top + k * 20 + 18]})
+        y += 40
+    rows = {}
+    for c in hbar_grouped_to_table(sort_lines(lines), 0.8, img)["cells"]:
+        rows.setdefault(c["row"], []).append({"failed": "X", "empty": "-"}.get(c["status"], c["text"]))
+    assert rows == {0: ["구분", "2024", "2023"], 1: ["I have a good understanding", "67%", "64%"], 2: ["I trust people", "45%", "-"]}
+
+
+def test_rotated_bars_to_table_pairs_slanted_names_in_order():
+    """
+    실제 사례(모델 테스트6.pdf 13쪽 모델별 환각 비율): 모델 이름이 45° 로 적혀 한 줄로 늘어서지 않았다.
+    값과 기운 이름을 왼쪽부터 짝짓고, 짝마다 간격이 거의 같을 때만 표를 만든다.
+    """
+    from app.pipeline.processors.image import rotated_bars_to_table
+
+    def L(t, box):
+        return {"text": t, "confidence": 0.99, "box": box}
+
+    lines = [L("3.00%", [10, 20, 60, 40]), L("0.00%", [10, 300, 60, 320]),  # 세로축 눈금 (이름보다 왼쪽)
+             L("2.90%", [90, 30, 140, 50]), L("2.80%", [160, 40, 210, 60]), L("2.60%", [230, 60, 280, 80]),
+             L("ai21labs/Jamba", [100, 330, 260, 450]), L("Qwen/Qwen2.5", [170, 330, 320, 440]), L("Intel/neural", [240, 330, 380, 430])]
+    rows = {}
+    for c in rotated_bars_to_table(lines, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "값"], 1: ["ai21labs/Jamba", "2.90%"], 2: ["Qwen/Qwen2.5", "2.80%"], 3: ["Intel/neural", "2.60%"]}
+    lines[-1] = L("Intel/neural", [380, 330, 520, 430])  # 간격이 들쭉날쭉 → 짝을 단정할 수 없다
+    assert rotated_bars_to_table(lines, 0.8) is None
+
+
+def test_end_labels_to_table_uses_last_category():
+    """
+    실제 사례(모델 테스트6.pdf 8쪽 국가별 AI 특허 비율): 연도별 값은 없고 선 끝(2023년)에만 "69.70%, China" 가 적혀 있다.
+    맨 오른쪽 항목의 값으로 | 구분 | 2023 | 표. 선 중간 값은 만들지 않는다.
+    """
+    from app.pipeline.processors.image import end_labels_to_table
+
+    def L(t, box):
+        return {"text": t, "confidence": 0.99, "box": box}
+
+    lines = [L("2021", [800, 620, 850, 650]), L("2022", [870, 620, 920, 650]), L("2023", [940, 620, 990, 650]),
+             L("69.70%, China", [960, 80, 1100, 110]), L("14.16%, United States", [960, 460, 1150, 490])]
+    rows = {}
+    for c in end_labels_to_table(lines, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "2023"], 1: ["China", "69.70%"], 2: ["United States", "14.16%"]}
+
+
+def test_dark_background_only_for_dark_solid_images():
+    """
+    어두운 단색 바탕 그림(보도자료 배너)만 색 뒤집기 대상. 흰 바탕, 일부만 어두운 그림, 사진처럼 섞인 바탕은 아니다.
+    실제 사례: 검정 바탕 배너 "국민안전 플러스" 의 굵은 노란 "플러스" 가 조각나 잡음으로 버려졌다 (뒤집으면 "플러스" 0.96).
+    """
+    import numpy as np
+
+    from app.pipeline.processors.image import _read_score, dark_background
+
+    banner = np.zeros((200, 600, 3), np.uint8)
+    banner[60:140, 100:500] = (250, 200, 60)  # 노란 글자 자리
+    assert dark_background(banner)
+    assert not dark_background(np.full((200, 600, 3), 255, np.uint8))  # 흰 바탕
+    half = np.full((200, 600, 3), 255, np.uint8)
+    half[:, :300] = 0  # 왼쪽만 어두움 → 어두운 비율 부족
+    assert not dark_background(half)
+    noisy = np.random.default_rng(0).integers(0, 160, (200, 600, 3)).astype(np.uint8)  # 고르지 않은 어두운 사진
+    assert not dark_background(noisy)
+
+    class S:
+        IMAGE_OCR_MIN_CONFIDENCE = 0.8
+
+    good = [{"text": "국민안전", "confidence": 0.99}, {"text": "플러스", "confidence": 0.96}]
+    bad = [{"text": "국민안전", "confidence": 0.99}, {"text": "MI.", "confidence": 0.52}, {"text": "7", "confidence": 0.63}]
+    assert _read_score(good, S) > _read_score(bad, S)
