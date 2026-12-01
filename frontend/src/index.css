@@ -1086,7 +1086,7 @@ button.danger:hover:not(:disabled) {
 :root {
   --bg: #ffffff;
   --card: #ffffff;
-  --line: #e2e7f0;
+  --line: #ced4da; /* 흰 배경 위에서도 카드·패널 테두리가 또렷하게 보이도록 */
   --text: #172033;
   --muted: #667085;
   --primary: #3158d5;
