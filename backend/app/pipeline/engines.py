@@ -248,6 +248,17 @@ class PaddleEngines:
             boxes.append([float(p[:, 0].min()), float(p[:, 1].min()), float(p[:, 0].max()), float(p[:, 1].max())])
         return boxes
 
+    def detect_text_polys(self, crop_rgb: np.ndarray) -> list[list[list[float]]]:
+        """
+        받는 값: 블록 crop 이미지
+        돌려주는 값: 글자 줄 사각형(점 4개, 시계 방향) 목록 [[[x, y] × 4], ...] (crop 기준 좌표)
+        사진처럼 글줄이 기울어져 있을 때 줄을 바로 세워 읽고, 기울어진 방향으로 줄을 나누는 데 쓴다 (processors/common.ocr_lines)
+        """
+        res = self.det_model.predict(self._bgr(crop_rgb), batch_size=1)
+        polys = res[0].json["res"]["dt_polys"] if res else []
+        return [[[float(x), float(y)] for x, y in np.asarray(poly, dtype=float).reshape(-1, 2)[:4]] for poly in polys
+                if np.asarray(poly).size >= 8]
+
     def recognize(self, line_images: list[np.ndarray], language: str) -> list[dict]:
         """
         받는 값: 줄 이미지 목록, 언어("auto"|"ko"|"en")

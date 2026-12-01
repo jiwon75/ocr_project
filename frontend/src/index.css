@@ -1015,3 +1015,6 @@ button.danger:hover:not(:disabled) {
   width: 16px;
   height: 16px;
 }
+
+/* 그림 속 글자: 그림 안 글줄대로 줄바꿈해서 보여 준다 */
+.sub.ocr-text { white-space: pre-line; }

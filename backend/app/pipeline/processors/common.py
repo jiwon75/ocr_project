@@ -104,21 +104,95 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     """
     crop 이미지에서 글자 줄을 찾고 인식한다.
     돌려주는 값: [{"text", "confidence", "lang", "box"(crop 기준), "candidates"}] — 읽기 순서로 정렬됨
+    글줄이 비스듬히 기운 사진(5° 넘게)이면 줄마다 바로 세워 읽고, 기운 방향을 기준으로 행을 나눈다.
+    (실제 사례: 37° 기운 휴대폰 화면 사진 — 수평 상자로는 여러 줄이 한 행으로 겹쳐 "그림 속 글자" 가 한 덩어리로 나왔다)
     """
-    boxes = ctx.engines.detect_text(crop)
+    polys = None
+    if hasattr(ctx.engines, "detect_text_polys"):
+        polys = ctx.engines.detect_text_polys(crop)
+        boxes = [[min(x for x, _ in p), min(y for _, y in p), max(x for x, _ in p), max(y for _, y in p)] for p in polys]
+    else:
+        boxes = ctx.engines.detect_text(crop)
     if not boxes:
         return []
+    angle = text_angle(polys) if polys else 0.0
+    tilted = abs(angle) > 5
     h, w = crop.shape[:2]
-    images, kept = [], []
-    for x1, y1, x2, y2 in boxes:
+    images, kept, kept_polys = [], [], []
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
         x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), min(w, int(round(x2))), min(h, int(round(y2)))
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue
-        images.append(crop[y1:y2, x1:x2])
+        images.append(rotate_crop(crop, polys[i]) if tilted else crop[y1:y2, x1:x2])
         kept.append([x1, y1, x2, y2])
+        kept_polys.append(polys[i] if polys else None)
     recs = ctx.engines.recognize(images, ctx.language)
     lines = [clean_line({**rec, "box": box}) for rec, box in zip(recs, kept)]
-    return sort_lines(drop_duplicate_lines(lines))
+    if not tilted:
+        return sort_lines(drop_duplicate_lines(lines))
+    for line, poly in zip(lines, kept_polys):
+        line["poly"] = [[round(x, 1), round(y, 1)] for x, y in poly]
+        line["_rot_box"] = _rotated_box(poly, angle)
+    return sort_tilted_lines(drop_duplicate_lines(lines))
+
+
+def text_angle(polys: list) -> float:
+    """글자 줄 사각형들의 주된 기울기(도). 긴 줄이 2개 이상 비슷한 각도를 가리킬 때만, 아니면 0."""
+    angles = []
+    for poly in polys:
+        pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+        if len(pts) < 4:
+            continue
+        edges = np.roll(pts, -1, axis=0) - pts
+        lengths = np.linalg.norm(edges, axis=1)
+        k = int(np.argmax(lengths))
+        if lengths[k] < 2 * max(float(np.min(lengths)), 1.0):
+            continue  # 글자 한두 개짜리 상자는 방향을 알 수 없다
+        dx, dy = edges[k]
+        angles.append((float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90)
+    if len(angles) < 2:
+        return 0.0
+    med = float(np.median(angles))
+    inliers = [a for a in angles if abs(a - med) <= 8]
+    return float(np.median(inliers)) if len(inliers) * 2 >= len(angles) else 0.0
+
+
+def rotate_crop(img: np.ndarray, poly) -> np.ndarray:
+    """기운 글자 줄(점 4개)을 바로 세운 줄 이미지로 펴서 자른다 (PaddleOCR 이 쓰는 방법과 같다)."""
+    import cv2
+
+    pts = np.asarray(poly, dtype=np.float32).reshape(4, 2)
+    w = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[2] - pts[3])))
+    h = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
+    if w < 2 or h < 2:
+        x1, y1 = np.maximum(pts.min(axis=0).astype(int), 0)
+        x2, y2 = pts.max(axis=0).astype(int)
+        return img[y1:max(y1 + 2, y2), x1:max(x1 + 2, x2)]
+    dst = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    out = cv2.warpPerspective(img, cv2.getPerspectiveTransform(pts, dst), (w, h),
+                              borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
+    if h / w >= 1.5:
+        out = np.rot90(out)
+    return np.ascontiguousarray(out)
+
+
+def _rotated_box(poly, angle: float) -> list[float]:
+    """사각형을 -angle 만큼 돌려(글줄을 수평으로 눕혀) 감싸는 상자."""
+    t = np.radians(-angle)
+    rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2) @ rot.T
+    return [float(pts[:, 0].min()), float(pts[:, 1].min()), float(pts[:, 0].max()), float(pts[:, 1].max())]
+
+
+def sort_tilted_lines(lines: list[dict]) -> list[dict]:
+    """기운 글줄: 수평으로 눕힌 상자(_rot_box)로 행·순서를 정한다. 저장하는 box 는 원래(수평 감싸는) 상자 그대로."""
+    tmp = [{**l, "box": l["_rot_box"], "_box": l["box"]} for l in lines]
+    out = []
+    for l in sort_lines(tmp):
+        l["box"] = l.pop("_box")
+        l.pop("_rot_box", None)
+        out.append(l)
+    return out
 
 
 # 한글 글자 바로 뒤에 붙은 세로 막대 모양 영문 한 글자(I, l, |) — 뒤에 공백·문장부호·끝이 올 때만
