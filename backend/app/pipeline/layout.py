@@ -221,7 +221,9 @@ def _drop_icons(engines, page_rgb: np.ndarray, boxes: list[list[float]]) -> list
     두 모델 결과(candidates)가 없으면(언어를 하나만 쓰는 경우) 아무것도 빼지 않는다.
     """
     h, w = page_rgb.shape[:2]
-    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1])]
+    # 세로로 긴 상자(높이 > 폭 × 1.5)는 세로 글줄이라 보지 않는다. 눕히지 않고 읽으면 엉뚱한 한두 글자가 나와 아이콘으로 오인됐다
+    # (실제 사례: 라면 포장지 세로 표시사항 "·신고번호…", "·제품명…" 두 줄이 아이콘으로 빠져 블록에서 사라졌다)
+    short = [b for b in boxes if b[3] - b[1] > 0 and (b[2] - b[0]) <= 3 * (b[3] - b[1]) and b[3] - b[1] <= 1.5 * (b[2] - b[0])]
     if not short or not hasattr(engines, "recognize"):
         return boxes
     crops = [page_rgb[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for b in short]
@@ -297,7 +299,8 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
 
     # 글 덩어리로 이미 나눈 사진 영역(split_from)은 다시 찾지 않는다. 거기서 일부러 뺀 썸네일·아이콘이 되살아나지 않게
     split = [blk["split_from"] for blk in blocks if blk.get("split_from")]
-    loose = [b for b in _drop_blobs(engines.detect_text(page_rgb))
+    detected = _drop_blobs(engines.detect_text(page_rgb))
+    loose = [b for b in detected
              if not any(covered(b, blk) for blk in blocks) and not any(_inside(b, r) for r in split)]
     if page_rgb is not None:
         loose = _drop_icons(engines, page_rgb, loose)
@@ -318,13 +321,83 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
         groups = [g for g in _group_boxes(loose, 0.6, hgap_ratio=1.0) if any(_inside(b, g) for b in tall)]
     else:
         groups = _group_boxes(loose, 0.6, hgap_ratio=1.0)
+    groups = _split_at_columns(groups, loose, blocks)
     if page_rgb is not None:
         groups = [t for g in groups if (t := _trim_icons(engines, page_rgb, g)) is not None]
+    groups = [g for g in groups if not _extend_neighbor_block(g, loose, blocks, detected)]
     return found + [
         {"type": "text", "label": "uncovered_text", "score": None,
          "bbox": [round(v, 1) for v in g], "source": source}
         for g in groups
     ]
+
+
+def _split_at_columns(groups: list[list[float]], boxes: list[list[float]], blocks: list[dict]) -> list[list[float]]:
+    """
+    레이아웃 모델이 찾은 블록들이 세로 틈으로 여러 단(열)으로 나뉘면, 그 틈을 가로지르는 글 묶음을 단마다 나눈다.
+    (실제 사례: 라면 스틱 포장지 두 개를 나란히 찍은 사진 — 로고·제목·표시사항은 스틱마다 따로 잡혔는데,
+     맨 위 "롱~스틱" 두 개가 글자 사이 틈이 가까워 한 블록으로 묶였다)
+    글자 상자 하나가 틈에 걸쳐 있으면(한 줄이 두 단을 가로지름) 나누지 않는다.
+    """
+    cols = _split_by_gap([b for b in blocks if b["type"] != "header" and b["type"] != "footer"], 0)
+    if len(cols) < 2:
+        return groups
+    cuts = []
+    for a, b in zip(cols, cols[1:]):
+        left, right = max(x["bbox"][2] for x in a), min(x["bbox"][0] for x in b)
+        cuts.append((left + right) / 2)
+    out = []
+    for g in groups:
+        members = [b for b in boxes if _inside(b, g)]
+        parts: dict[int, list[list[float]]] = {}
+        crossing = False
+        for b in members:
+            side = sum(1 for c in cuts if (b[0] + b[2]) / 2 > c)
+            if any(b[0] < c < b[2] for c in cuts):
+                crossing = True
+            parts.setdefault(side, []).append(b)
+        if crossing or len(parts) < 2:
+            out.append(g)
+            continue
+        for ms in parts.values():
+            out.append([min(b[0] for b in ms), min(b[1] for b in ms), max(b[2] for b in ms), max(b[3] for b in ms)])
+    return out
+
+
+def _is_vertical(boxes: list[list[float]]) -> bool:
+    """글줄 상자 대부분이 세로로 긴지(세로쓰기·90° 돌아간 글)."""
+    return sum(1 for b in boxes if b[3] - b[1] > 1.5 * (b[2] - b[0])) * 2 > len(boxes)
+
+
+def _extend_neighbor_block(g: list[float], boxes: list[list[float]], blocks: list[dict],
+                           all_boxes: list[list[float]] | None = None) -> bool:
+    """
+    레이아웃 모델의 글 블록 바로 옆(또는 아래)에 붙은 글 묶음은 따로 블록을 만들지 않고 그 블록을 넓혀 합친다. 합쳤으면 True.
+    (실제 사례: 세로로 인쇄된 표시사항 상자에서 모델이 다섯 줄 중 세 줄만 블록으로 잡아, 나머지 "·신고번호", "·제품명" 두 줄이
+     따로 놀았다)
+    붙었다고 보는 기준: 다음 줄이 오는 쪽(가로 글은 아래·위, 세로 글은 옆)으로 틈이 줄 굵기(가로 글은 높이, 세로 글은 폭)
+    가운데값보다 작고, 줄 방향으로 서로 절반 넘게 겹치고, 블록 안 글줄과 방향(가로·세로)이 같을 때.
+    """
+    members = [b for b in boxes if _inside(b, g)]
+    if not members:
+        return False
+    thick = sorted(min(b[2] - b[0], b[3] - b[1]) for b in members)[len(members) // 2]
+    vertical = _is_vertical(members)
+    ax = 0 if vertical else 1  # 세로 글의 다음 줄은 옆, 가로 글의 다음 줄은 아래·위
+    lo, hi, olo, ohi = ax, ax + 2, 1 - ax, 3 - ax
+    for blk in blocks:
+        if blk["type"] != "text" or blk.get("label") in ("uncovered_text", "photo_text"):
+            continue
+        t = blk["bbox"]
+        inner = [b for b in (all_boxes or []) if _inside(b, t)]
+        if inner and _is_vertical(inner) != vertical:
+            continue  # 글 방향이 다른 블록(세로 표시사항 아래의 가로 글씨)과는 합치지 않는다
+        gap = max(g[lo] - t[hi], t[lo] - g[hi])
+        overlap = min(g[ohi], t[ohi]) - max(g[olo], t[olo])
+        if gap < thick and overlap > 0.5 * min(g[ohi] - g[olo], t[ohi] - t[olo]):
+            blk["bbox"] = [round(v, 1) for v in (min(t[0], g[0]), min(t[1], g[1]), max(t[2], g[2]), max(t[3], g[3]))]
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------

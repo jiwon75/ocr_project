@@ -161,7 +161,8 @@ def line_angle(poly) -> float | None:
 
 def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
     """
-    줄 이미지를 읽고, 기준 점수(OCR_CONFIDENCE_THRESHOLD)에 못 미친 줄만 180° 뒤집어 한 번 더 읽어 더 자신 있는 쪽을 쓴다.
+    줄 이미지를 읽고, 기준 점수(OCR_CONFIDENCE_THRESHOLD)에 못 미친 줄만 180°(정사각형에 가까운 조각은 90°·270° 도) 돌려
+    한 번 더 읽어 가장 자신 있는 쪽을 쓴다. 90°·270° 로 돌려 읽은 줄에는 "rotated": 90|270 을 남긴다.
     (실제 사례: 라면 포장지 아래쪽에 거꾸로 인쇄된 "더 2.5 길어진" 이 "C", "Cl" 조각으로 읽혔다)
     잘 읽힌 줄은 다시 읽지 않으므로 보통 문서는 시간이 늘지 않는다. 뒤집어 읽은 줄에는 "flipped": True 를 남긴다.
     """
@@ -171,11 +172,15 @@ def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
     retry = [i for i, r in enumerate(recs) if (r.get("confidence") or 0) < threshold and images[i].size > 0]
     if not retry:
         return recs
-    again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], 2)) for i in retry], ctx.language)
+    # 180° 는 모든 약한 줄, 90°·270° 는 정사각형에 가깝거나 세로로 긴 조각만 (가로로 긴 줄을 세우면 엉뚱한 글자만 나온다)
+    # (실제 사례: 오뚜기 로고 속 "오뚜기" 는 90° 돌아간 글자인데 정사각형 상자 하나로 잡혀 "E"(0.44)로 읽혔다)
+    jobs = [(i, k) for i in retry for k in (2, 1, 3)
+            if k == 2 or images[i].shape[0] >= 0.6 * images[i].shape[1]]
+    again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], k)) for i, k in jobs], ctx.language)
     recs = list(recs)
-    for i, r in zip(retry, again):
+    for (i, k), r in zip(jobs, again):
         if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
-            recs[i] = {**r, "flipped": True}
+            recs[i] = {**r, "flipped": True} if k == 2 else {**r, "rotated": k * 90}
     return recs
 
 
