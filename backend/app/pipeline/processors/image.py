@@ -88,7 +88,8 @@ def chart_to_table(lines: list[dict], threshold: float, img: np.ndarray | None =
         per_cat.setdefault(min(range(len(cats)), key=lambda i: abs(centers[i] - _cx(v))), []).append(v)
     counts = {len(per_cat.get(i, [])) for i in range(len(cats))}
     if len(counts) != 1 or 0 in counts:
-        return None
+        # 항목마다 값 개수가 다르면(어떤 계열은 일부 항목에만 있음) 막대 색으로 계열을 정해 본다
+        return _uneven_bars_by_color(img, lines, cats, per_cat, threshold) if img is not None else None
     n_series = counts.pop()
 
     # 한 항목 안의 값들이 옆으로 나란한지(묶은 막대) 위아래로 쌓였는지(누적 막대) 본다.
@@ -195,6 +196,94 @@ def _stack_layers_match(img: np.ndarray, lines: list[dict], cats: list[dict], pe
         if any(r[0] is None or isinstance(r[0], str) for r in merged) or len(layers) != len(vs):
             return False
     return True
+
+
+def _bar_color_below(img: np.ndarray, bg, num: dict, cat: dict):
+    """숫자 바로 아래부터 항목 이름 위까지의 막대 색. 아주 짧은 막대(0.8 처럼 몇 픽셀)도 잰다. 막대가 없으면 None."""
+    top, bottom = int(num["box"][3]) + 1, int(cat["box"][1]) - 2
+    w = num["box"][2] - num["box"][0]
+    x0, x1 = int(num["box"][0] + 0.3 * w), int(num["box"][2] - 0.3 * w)
+    if bottom <= top or x1 <= x0:
+        return None
+    px = img[top:bottom, x0:x1, :3].reshape(-1, 3).astype(int)
+    px = px[np.abs(px - bg).max(axis=1) > 25]
+    return np.median(px, axis=0) if len(px) >= 6 else None
+
+
+def _uneven_bars_by_color(img: np.ndarray, lines: list[dict], cats: list[dict], per_cat: dict,
+                          threshold: float) -> dict | None:
+    """
+    묶은 막대인데 항목마다 값 개수가 다를 때(어떤 계열이 일부 항목에만 있음) 막대 색으로 계열을 정해 표를 만든다.
+      1) 범례: 낱말 바로 왼쪽 네모 색 (그래프 아래·위 어디든)
+      2) 값마다 바로 아래 막대 색 → 가장 가까운 범례 색 (차이 50 이하, 한 항목에 같은 계열은 하나만)
+      3) 값이 없는 칸: 그 항목 자리에 그 계열 색 막대가 정말 없으면 빈칸(자료 없음), 막대는 있는데 숫자가 없으면 추출 실패
+    실패 칸이 절반을 넘거나 하나라도 짝이 애매하면 None ([규칙 3]).
+    실제 사례(모델 테스트6.pdf 14쪽 "AI 및 생성형 AI에 대한 글로벌 민간 투자액"): 생성형 AI 투자액이 2019년부터만 있어
+    2013~2018년은 막대 1개, 2019~2024년은 2개라 "항목마다 값 개수가 같아야" 하는 규칙에서 표를 만들지 못했다.
+    """
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines if l.get("text"))
+    lh = heights[len(heights) // 2]
+    bg = _bg_color(img)
+    cat_ids = {id(c) for c in cats}
+    legend = []
+    for l in lines:
+        name = re.sub(r"^[^A-Za-z가-힣]+|[^A-Za-z가-힣)]+$", "", l.get("text") or "").strip()
+        if id(l) in cat_ids or not _HANGUL_RE.search(name) or (l.get("confidence") or 1.0) < 0.6:
+            continue
+        x0, y0, x1, y1 = l["box"]
+        # 네모는 글자 상자 바로 앞이나 상자 앞부분 안쪽에 있다 (실제 사례: "■AI분야투자액" 의 네모가 상자 안쪽).
+        # 회색·검정 글자는 빼고 색이 있는(채도 30 이상) 픽셀만 본다
+        region = img[max(0, int(y0)):int(y1), max(0, int(x0 - 1.5 * lh)):int(min(x1, x0 + 1.0 * lh)), :3]
+        px = region.reshape(-1, 3).astype(int)
+        px = px[(np.abs(px - bg).max(axis=1) > 25) & ((px.max(axis=1) - px.min(axis=1)) >= 30)]
+        if len(px) >= 0.3 * lh:
+            legend.append((name, np.median(px, axis=0)))
+    n_series = max((len(v) for v in per_cat.values()), default=0)
+    if n_series < 2 or len(legend) != n_series or any(np.abs(a[1] - b[1]).max() <= 30 for i, a in enumerate(legend) for b in legend[i + 1:]):
+        return None
+    refs = np.stack([c for _, c in legend])
+    grid: dict[tuple[int, int], dict] = {}
+    for i, vs in per_cat.items():
+        for v in vs:
+            c = _bar_color_below(img, bg, v, cats[i])
+            if c is None:
+                return None
+            diff = np.abs(refs - c).max(axis=1)
+            s = int(diff.argmin())
+            if diff[s] > 50 or (i, s) in grid:
+                return None
+            grid[(i, s)] = v
+    centers = [_cx(c) for c in cats]
+    spacing = min(b - a for a, b in zip(centers, centers[1:])) if len(centers) > 1 else lh * 4
+    cells = [_cell(0, 0, "구분", threshold)] + [_cell(0, k + 1, n, threshold) for k, (n, _) in enumerate(legend)]
+    failed = 0
+    for i, cat in enumerate(cats):
+        cells.append(_cell(i + 1, 0, cat["text"], threshold, cat.get("confidence")))
+        for s in range(n_series):
+            v = grid.get((i, s))
+            if v is not None:
+                cells.append(_cell(i + 1, s + 1, v["text"], threshold, v.get("confidence")))
+                continue
+            # 이 항목 자리(항목 이름 바로 위)에 이 계열 색 막대가 있는가
+            y1, y0 = int(cat["box"][1]) - 2, int(cat["box"][1] - 3 * lh)
+            x0, x1 = int(centers[i] - spacing / 2), int(centers[i] + spacing / 2)
+            region = img[max(0, y0):max(0, y1), max(0, x0):x1, :3].astype(int)
+            # 같은 색이 4픽셀 폭 이상 이어져야 막대다. 다른 막대 가장자리의 흐린 픽셀(1~2픽셀 폭)은 비슷한 색이라도 막대가 아니다
+            # (실제 사례: 진한 파랑 막대 가장자리가 연한 생성형 막대 색과 비슷해 2013~2017년에 "막대 있음"으로 잘못 보았다)
+            cols = (np.abs(region - refs[s]).max(axis=2) <= 30).sum(axis=0) >= 3
+            run = best_run = 0
+            for on in cols:
+                run = run + 1 if on else 0
+                best_run = max(best_run, run)
+            has_bar = best_run >= 4
+            if has_bar:
+                failed += 1
+                cells.append(_cell(i + 1, s + 1, None, threshold))
+            else:
+                cells.append({**_cell(i + 1, s + 1, "", threshold), "status": "empty"})
+    if failed * 2 > len(cats) * n_series:
+        return None
+    return {"n_rows": len(cats) + 1, "n_cols": n_series + 1, "cells": cells}
 
 
 def _segment_color(img: np.ndarray, bg, num: dict, lh: float):
@@ -432,18 +521,34 @@ def line_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = 
             continue
         x0, y0, x1, y1 = v["box"]
         w, h = x1 - x0, y1 - y0
-        window = img[max(0, int(y0 - h)):int(y1 + h), max(0, int(x0 - 0.5 * w)):int(x1 + 0.5 * w), :3].astype(int).reshape(-1, 3)
-        px = window[_colored(window)]
-        if len(px) < 5:
+        wx0, wy0 = max(0, int(x0 - 0.5 * w)), max(0, int(y0 - h))
+        window = img[wy0:int(y1 + h), wx0:int(x1 + 0.5 * w), :3].astype(int)
+        mask = _colored(window)
+        if mask.sum() < 5:
             return None
-        if len(px) > 0.5 * len(window):
+        if mask.mean() > 0.5:
             # 값 둘레가 절반 넘게 색이면 막대(칸) 위에 적힌 값이다 → 꺾은선이 아니다.
             # 실제 사례(빗금 누적 막대): 막대 규칙이 거절한 그래프를 꺾은선으로 보고, 못 읽은 층을 말없이 뺀 표를 만들었다
             return None
-        nearest = np.abs(px[:, None, :] - refs[None, :, :]).max(axis=2).argmin(axis=1)
-        counts = np.bincount(nearest, minlength=len(legend))
-        s = int(counts.argmax())
-        if counts[s] < 0.7 * len(px) or (i, s) in grid:
+        # 둘레의 색 픽셀을 범례 색으로 나누고, 숫자 가운데에서 가장 가까운 색을 그 값의 계열로 본다.
+        # 두 번째로 가까운 색보다 1.5배 넘게 가까울 때만 인정한다 (선이 여럿 지나가 애매하면 포기).
+        # 실제 사례(테스트 선 7개 "도시별 월간 방문객 수"): 선 간격이 좁아 숫자 둘레에 위·아래 선이 함께 들어와,
+        # "한 색이 70% 이상" 기준으로는 모든 값을 포기했다. 숫자는 자기 점 바로 옆에 적힌다
+        ys, xs = np.nonzero(mask)
+        px = window[ys, xs]
+        diff = np.abs(px[:, None, :] - refs[None, :, :]).max(axis=2)
+        series = diff.argmin(axis=1)
+        # 글자 테두리의 흐린 픽셀(흰 배경과 섞인 색)은 다른 계열 색에 가깝게 나뉠 수 있어, 범례 색과 충분히 비슷한(차이 40 이하)
+        # 픽셀만 쓰고, 가장 가까운 한 픽셀이 아니라 5번째로 가까운 픽셀까지의 거리로 비교한다
+        # (실제 사례: 파란 "470" 의 테두리 픽셀이 보라(광주)로 나뉘어 파랑·보라가 같은 거리 1.1 로 나왔다)
+        close = diff.min(axis=1) <= 40
+        dist = np.hypot(xs + wx0 - _cx(v), ys + wy0 - _cy(v))
+        best = sorted((float(np.sort(dist[close & (series == k)])[4]), k) for k in range(len(legend))
+                      if (close & (series == k)).sum() >= 5)
+        if not best or (len(best) > 1 and best[1][0] < 1.5 * best[0][0]):
+            return None
+        s = best[0][1]
+        if (i, s) in grid:
             return None
         grid[(i, s)] = v
     if len(grid) * 2 < len(cats) * len(legend):
@@ -455,6 +560,199 @@ def line_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = 
             v = grid.get((i - 1, k))
             cells.append(_cell(i, k + 1, v["text"] if v else None, threshold, v.get("confidence") if v else None))
     return {"n_rows": len(cats) + 1, "n_cols": len(legend) + 1, "cells": cells}
+
+
+def _left_run(img: np.ndarray, bg, line: dict) -> tuple[int, np.ndarray | None]:
+    """글자 상자 바로 왼쪽으로 이어진 색 픽셀 길이와 그 색. 막대 끝에 적힌 값이면 길고, 범례 네모면 짧다."""
+    x0, y0, x1, y1 = line["box"]
+    cy = int((y0 + y1) / 2)
+    h = max(2, int(0.15 * (y1 - y0)))
+    band = img[max(0, cy - h):cy + h + 1, :max(0, int(x0) - 1), :3].astype(int)
+    if band.size == 0:
+        return 0, None
+    row = np.median(band, axis=0)  # 줄마다 가운데 값 → 글자 획보다 막대·네모가 남는다
+    colored = (np.abs(row - bg).max(axis=1) > 25) & ((row.max(axis=1) - row.min(axis=1)) >= 30)
+    gap = 0
+    x = len(colored) - 1
+    while x >= 0 and not colored[x] and gap < 6:  # 글자와 막대 사이 몇 픽셀 틈
+        x -= 1
+        gap += 1
+    end = x
+    while x >= 0 and colored[x]:
+        x -= 1
+    run = end - x
+    return run, (np.median(row[x + 1:end + 1], axis=0) if run > 0 else None)
+
+
+def hbar_grouped_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = None) -> dict | None:
+    """
+    가로 묶은 막대 → 표 (| 구분 | 계열… |). 항목 이름이 여러 줄이어도, 일부 항목에 막대가 빠져도 된다. 그림이 있어야 한다.
+      1) 값: 바로 왼쪽에 긴 막대(줄 높이 2배 넘게)가 붙은 숫자. 축 눈금·범례 연도는 왼쪽에 막대가 없거나 작은 네모뿐
+      2) 범례: 왼쪽에 작은 색 네모가 있는 글자(연도 숫자도 된다). 계열 이름
+      3) 값마다 막대 색 → 가장 가까운 범례 색 (차이 50 이하)
+      4) 항목: 위→아래로 보며 계열 순서가 처음으로 돌아가면 새 항목 (막대가 빠진 항목도 나뉜다)
+      5) 이름: 항목 높이에 있는 왼쪽 글자 줄(오른쪽 끝이 나란함)을 이어 붙인다
+      6) 값이 없는 칸은 그 항목 높이에 그 색 막대가 없으면 빈칸, 있으면 추출 실패
+    하나라도 애매하면 None ([규칙 3]).
+    실제 사례(모델 테스트6.pdf 23쪽 AI 인식 설문): 항목 이름이 2~3줄, 막대가 최대 3개(2024·2023·2022)이고 일부 항목은 1~2개.
+    """
+    if img is None:
+        return None
+    lines = _split_number_lines(lines)
+    texts = [l for l in lines if (l.get("text") or "").strip() and (l.get("confidence") or 0) >= threshold]
+    if not texts:
+        return None
+    heights = sorted(l["box"][3] - l["box"][1] for l in texts)
+    lh = heights[len(heights) // 2]
+    bg = _bg_color(img)
+    values, legend = [], []
+    for l in texts:
+        run, color = _left_run(img, bg, l)
+        if color is not None and _is_number(l["text"]) and run >= 2 * lh:
+            values.append((l, color))
+            continue
+        # 범례: 글자 바로 앞(또는 상자 앞부분 안쪽)의 작은 색 네모, 그보다 왼쪽은 색이 없어야 한다(막대 끝 값이 아님).
+        # 실제 사례: 범례 "■2024" 의 네모가 글자 상자 안쪽에 있었다
+        x0, y0, x1, y1 = l["box"]
+        near = img[int(y0):int(y1), max(0, int(x0 - 1.5 * lh)):int(min(x1, x0 + 1.2 * lh)), :3].reshape(-1, 3).astype(int)
+        far = img[int(y0):int(y1), max(0, int(x0 - 4 * lh)):max(0, int(x0 - 1.5 * lh)), :3].reshape(-1, 3).astype(int)
+        sat = lambda px: px[(np.abs(px - bg).max(axis=1) > 25) & ((px.max(axis=1) - px.min(axis=1)) >= 30)]
+        sq = sat(near)
+        if len(sq) >= 0.3 * lh and len(sat(far)) < 0.3 * lh:
+            legend.append(((l["text"] or "").strip(), np.median(sq, axis=0), l))
+    if len(values) < 3 or len(legend) < 2:
+        return None
+    if any(np.abs(a[1] - b[1]).max() <= 30 for i, a in enumerate(legend) for b in legend[i + 1:]):
+        return None
+    legend.sort(key=lambda e: (_cy(e[2]), _cx(e[2])))  # 범례 순서(위→아래, 왼→오른쪽)
+    refs = np.stack([c for _, c, _ in legend])
+    series_of = []
+    for v, c in sorted(values, key=lambda vc: _cy(vc[0])):
+        diff = np.abs(refs - c).max(axis=1)
+        s = int(diff.argmin())
+        if diff[s] > 50:
+            return None
+        series_of.append((v, s))
+    groups: list[list[tuple[dict, int]]] = []
+    for v, s in series_of:
+        if not groups or s <= groups[-1][-1][1]:
+            groups.append([])
+        groups[-1].append((v, s))
+    if len(groups) < 2:
+        return None
+    # 항목 이름: 오른쪽 끝이 나란한 왼쪽 글자 줄을 가장 가까운 항목에
+    value_ids = {id(v) for v, _ in values} | {id(e[2]) for e in legend}
+    left_edge = min(v["box"][0] for v, _ in values)
+    words = [l for l in texts if id(l) not in value_ids and l["box"][2] < left_edge and _LETTER_RE.search(l["text"])]
+    if not words:
+        return None
+    rights = sorted(w["box"][2] for w in words)
+    edge = rights[len(rights) // 2]
+    words = [w for w in words if abs(w["box"][2] - edge) <= 1.5 * lh]
+    centers = [(min(_cy(v) for v, _ in g) + max(_cy(v) for v, _ in g)) / 2 for g in groups]
+    names: dict[int, list[dict]] = {}
+    for w in words:
+        k = min(range(len(groups)), key=lambda i: abs(centers[i] - _cy(w)))
+        names.setdefault(k, []).append(w)
+    if len(names) != len(groups):
+        return None
+    n_series = len(legend)
+    cells = [_cell(0, 0, "구분", threshold)] + [_cell(0, k + 1, n, threshold) for k, (n, _, _) in enumerate(legend)]
+    failed = 0
+    for r, g in enumerate(groups, start=1):
+        label = " ".join(w["text"].strip() for w in sorted(names[r - 1], key=_cy))
+        cells.append(_cell(r, 0, label, threshold, min(w.get("confidence") or 1.0 for w in names[r - 1])))
+        got = {s: v for v, s in g}
+        # 이 항목의 막대 자리: 이웃 항목과의 중간선까지 (여유를 주면 이웃 항목 막대가 들어와 "막대 있음"으로 잘못 보았다)
+        first, last = min(v["box"][1] for v, _ in g), max(v["box"][3] for v, _ in g)
+        top = (max(v["box"][3] for v, _ in groups[r - 2]) + first) / 2 if r > 1 else first - lh
+        bottom = (min(v["box"][1] for v, _ in groups[r]) + last) / 2 if r < len(groups) else last + lh
+        for s in range(n_series):
+            v = got.get(s)
+            if v is not None:
+                cells.append(_cell(r, s + 1, v["text"], threshold, v.get("confidence")))
+                continue
+            band = img[max(0, int(top)):int(bottom), int(edge + 0.5 * lh):int(left_edge), :3].astype(int)
+            rows_hit = (np.abs(band - refs[s]).max(axis=2) <= 30).sum(axis=1) if band.size else np.array([0])
+            if rows_hit.max(initial=0) >= 2 * lh:
+                failed += 1
+                cells.append(_cell(r, s + 1, None, threshold))
+            else:
+                cells.append({**_cell(r, s + 1, "", threshold), "status": "empty"})
+    if failed * 2 > len(groups) * n_series:
+        return None
+    return {"n_rows": len(groups) + 1, "n_cols": n_series + 1, "cells": cells}
+
+
+def rotated_bars_to_table(lines: list[dict], threshold: float) -> dict | None:
+    """
+    항목 이름이 비스듬히(45° 등) 적힌 세로 막대 → 표 (| 구분 | 값 |). 모양이 안 맞으면 None.
+      값: 막대 위 숫자(왼쪽 세로축 눈금보다 오른쪽), 이름: 값보다 아래에 있는 기운 글자(상자가 가로·세로 모두 긴 것).
+      왼쪽부터 순서대로 짝짓고, 짝마다 "값 가운데 - 이름 상자 왼쪽" 차이가 거의 같아야 한다(간격 확인).
+    실제 사례(모델 테스트6.pdf 13쪽 최신 모델별 환각 비율): 모델 이름 15개가 45° 로 적혀, 이름이 한 줄로 늘어서지 않아
+    세로 막대 규칙이 항목 줄을 찾지 못했다. 이름은 OCR 이 읽은 그대로 둔다(앞 글자가 잘려 읽힌 것도 고치지 않는다).
+    """
+    texts = [l for l in lines if (l.get("text") or "").strip() and (l.get("confidence") or 0) >= threshold]
+    if not texts:
+        return None
+    heights = sorted(l["box"][3] - l["box"][1] for l in texts if _is_number(l["text"]))
+    if len(heights) < 3:
+        return None
+    lh = heights[len(heights) // 2]
+    labels = [l for l in texts if not _is_number(l["text"]) and _LETTER_RE.search(l["text"])
+              and l["box"][3] - l["box"][1] > 2 * lh and l["box"][2] - l["box"][0] > 2 * lh]
+    if len(labels) < 3:
+        return None
+    left = min(l["box"][0] for l in labels)
+    top = min(l["box"][1] for l in labels)
+    values = [l for l in texts if _is_number(l["text"]) and _cx(l) >= left and l["box"][3] <= top]
+    if len(values) != len(labels):
+        return None
+    labels.sort(key=lambda l: l["box"][0])
+    values.sort(key=_cx)
+    xs = [_cx(v) for v in values]
+    spacing = min(b - a for a, b in zip(xs, xs[1:]))
+    offsets = [_cx(v) - l["box"][0] for v, l in zip(values, labels)]
+    if spacing <= 0 or max(offsets) - min(offsets) > 0.5 * spacing:
+        return None  # 이름과 막대의 간격이 들쭉날쭉하면 짝이 맞는지 알 수 없다
+    cells = [_cell(0, 0, "구분", threshold), _cell(0, 1, "값", threshold)]
+    for r, (v, l) in enumerate(zip(values, labels), start=1):
+        cells += [_cell(r, 0, l["text"].strip(), threshold, l.get("confidence")), _cell(r, 1, v["text"], threshold, v.get("confidence"))]
+    return {"n_rows": len(labels) + 1, "n_cols": 2, "cells": cells}
+
+
+_END_LABEL_RE = re.compile(r"^\s*([+-]?\d[\d.,]*%?)\s*,\s*(.*[A-Za-z가-힣].*)$")
+
+
+def end_labels_to_table(lines: list[dict], threshold: float) -> dict | None:
+    """
+    선 끝에 "값, 이름" 이 붙은 꺾은선("69.70%, China") → 표 (| 구분 | 맨 오른쪽 항목 |). 모양이 안 맞으면 None.
+      이름표 2개 이상이 모두 맨 오른쪽 항목(아래 이름 줄의 마지막) 근처나 그보다 오른쪽에 있어야 한다 → 그 항목의 값으로 본다.
+      선 중간의 값은 그림에 없으므로 만들지 않는다 ([규칙 3]). OCR 이 못 읽은 이름표는 빠진다.
+    실제 사례(모델 테스트6.pdf 8쪽 국가별 AI 특허 비율): 연도별 값은 없고 2023년 끝에만 "69.70%, China" 등이 적혀 있다.
+    """
+    texts = [l for l in lines if (l.get("text") or "").strip() and (l.get("confidence") or 0) >= threshold]
+    pairs = []
+    for l in texts:
+        m = _END_LABEL_RE.match(l["text"])
+        if m:
+            pairs.append((m.group(2).strip(), m.group(1), l))
+    if len(pairs) < 2:
+        return None
+    # 맨 아래 줄의 항목 이름(연도 등) 중 가장 오른쪽
+    bottom = max(texts, key=lambda l: l["box"][3])
+    row = [l for l in texts if abs(_cy(l) - _cy(bottom)) <= 0.5 * (bottom["box"][3] - bottom["box"][1])]
+    if len(row) < 2:
+        return None
+    last = max(row, key=_cx)
+    spacing = (max(_cx(l) for l in row) - min(_cx(l) for l in row)) / (len(row) - 1)
+    if any(l["box"][0] < _cx(last) - spacing for _, _, l in pairs):
+        return None  # 이름표가 선 끝(맨 오른쪽 항목)에 있어야 한다
+    pairs.sort(key=lambda p: _cy(p[2]))
+    cells = [_cell(0, 0, "구분", threshold), _cell(0, 1, last["text"].strip(), threshold)]
+    for r, (name, value, l) in enumerate(pairs, start=1):
+        cells += [_cell(r, 0, name, threshold, l.get("confidence")), _cell(r, 1, value, threshold, l.get("confidence"))]
+    return {"n_rows": len(pairs) + 1, "n_cols": 2, "cells": cells}
 
 
 def pie_legend_to_table(lines: list[dict], threshold: float) -> dict | None:
@@ -642,12 +940,15 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
         chart = (chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
-                 or line_to_table(lines, threshold, crop) or pie_legend_to_table(lines, threshold))
+                 or hbar_grouped_to_table(lines, threshold, crop)
+                 or line_to_table(lines, threshold, crop) or pie_legend_to_table(lines, threshold)
+                 or rotated_bars_to_table(lines, threshold) or end_labels_to_table(lines, threshold))
     elif chart is None and block.get("source") == "hwp" and lines:
         # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
         # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
         # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
         chart = _hwp_chart(chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
+                           or hbar_grouped_to_table(lines, threshold, crop)
                            or line_to_table(lines, threshold, crop) or parse_pie(lines, threshold)
                            or pie_legend_to_table(lines, threshold), lines)
 
