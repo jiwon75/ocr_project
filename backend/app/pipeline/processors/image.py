@@ -20,6 +20,7 @@ from app.pipeline.processors.common import (
     read_source,
     sort_lines,
 )
+from app.pipeline.charts import parse_pie
 from app.pipeline.preprocess import pdf_words_in_bbox
 import re
 
@@ -149,6 +150,22 @@ def merge_text_layer(ocr: list[dict], stored: list[dict], offset: tuple[float, f
     return sort_lines(tl + [o for o in ocr if not covered(o)])
 
 
+def _hwp_chart(table: dict | None, lines: list[dict]) -> dict | None:
+    """
+    HWP 그림에서 표 변환이 성공했을 때, 정말 그래프였는지 한 번 더 본다. 아니면 None.
+    그래프라면 그림 속 글자 대부분(항목 이름 + 값)이 표에 들어간다. 항목은 3개 이상이어야 한다.
+    실제 사례: 보도자료 인포그래픽(줄 81개)에서 카드 번호 "3" 두 개와 그 아래 제목을 막대그래프로 보고
+    2줄짜리 표를 만들었다 (표에 쓰인 글자 4줄 / 81줄 = 5%). 진짜 막대·꺾은선 그래프는 60~70% 였다.
+    """
+    if not table:
+        return None
+    rows = table.get("n_rows", 0) - 1  # 머리 행 제외
+    used = rows * table.get("n_cols", 0)
+    if rows < 3 or not lines or used < 0.4 * len(lines):
+        return None
+    return table
+
+
 def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     """
     받는 값: 처리 상자, 이미지 블록
@@ -174,20 +191,28 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     if crop is not None:
         try:
             lines = ocr_lines(ctx, crop)
-            # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
-            # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다)
-            if block.get("label") != "chart":
-                lines = _sort_image_reading_order(lines)
         except Exception as e:  # 그림 속 글자는 덤이므로, OCR 이 실패해도 이미지 저장 자체는 성공으로 둔다
             ocr_error = f"{type(e).__name__}: {e}"
 
     # 1단계가 인포그래픽을 그래프마다 나누면서 이미 값 표를 만들어 둔 블록 (charts.py)
     chart = block.get("chart_table")
+    threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
-        chart = chart_to_table(lines, ctx.settings.OCR_CONFIDENCE_THRESHOLD)
+        chart = chart_to_table(lines, threshold)
+    elif chart is None and block.get("source") == "hwp" and lines:
+        # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
+        # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
+        # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
+        chart = _hwp_chart(chart_to_table(lines, threshold) or parse_pie(lines, threshold), lines)
+
+    # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
+    # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다).
+    # 표 변환이 줄의 행 번호를 쓰므로 칸 단위 정렬은 변환 뒤에 한다
+    is_chart = block.get("label") == "chart" or chart is not None
+    if not is_chart:
+        lines = _sort_image_reading_order(lines)
 
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
-    is_chart = block.get("label") == "chart"
     lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart)
     if block.get("source") == "text-layer" and crop is not None and ctx.pdf_path is not None:
         info = ctx.page_info(block["page"])

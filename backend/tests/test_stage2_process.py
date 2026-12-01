@@ -573,3 +573,20 @@ def test_image_text_reads_column_by_column():
              line("그림 제목", 100, 20, 300, 40), line("전체", 320, 20, 500, 40)]
     assert join_lines(_sort_image_reading_order(lines)).split("\n") == [
         "그림 제목 전체", "왼쪽 1", "왼쪽 2", "왼쪽 3", "오른쪽 1", "오른쪽 2", "오른쪽 3"]
+
+
+def test_hwp_picture_chart_needs_most_text_in_table():
+    """
+    HWP 그림은 그래프인지 몰라서 표 변환을 일단 시도한다. 표에 그림 글자 대부분이 쓰이고 항목이 3개 이상일 때만 그래프로 본다.
+    실제 사례: 보도자료 인포그래픽(줄 81개)의 카드 번호 "3" 두 개를 막대 값으로 보고 2줄짜리 표를 만들었다.
+    """
+    from app.pipeline.processors.image import _hwp_chart
+
+    def table(n_items):
+        return {"n_rows": n_items + 1, "n_cols": 2, "cells": []}
+
+    lines = [{"text": str(i), "box": [0, 0, 1, 1]} for i in range(15)]
+    assert _hwp_chart(table(6), lines) is not None  # 막대 6개: 12/15 줄이 표에 쓰임
+    assert _hwp_chart(table(2), lines) is None  # 항목 2개
+    assert _hwp_chart(table(3), lines * 6) is None  # 6/90 줄만 표에 쓰임 (인포그래픽)
+    assert _hwp_chart(None, lines) is None

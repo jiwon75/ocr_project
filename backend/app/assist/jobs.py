@@ -199,7 +199,8 @@ def _recognize(settings, prompt: str, image_path, block: dict, result: dict) -> 
     """
     image = image_path.read_bytes()
     lines = result.get("lines") or []
-    if (block["type"] != "image" or block.get("label") == "chart" or not getattr(settings, "AI_OCR_SPLIT_IMAGES", False)
+    if (block["type"] != "image" or block.get("label") == "chart" or result.get("chart_table")
+            or not getattr(settings, "AI_OCR_SPLIT_IMAGES", False)
             or len(lines) <= settings.AI_OCR_SPLIT_MAX_LINES):
         return ollama.chat_image(settings, OCR_SYSTEM, prompt, image).strip()
     with Image.open(image_path) as img:
