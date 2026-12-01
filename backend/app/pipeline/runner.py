@@ -12,6 +12,9 @@
 """
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 from app import db
 from app.config import Settings
 from app.logger import log_ctx, logger, stage_log
@@ -45,6 +48,7 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         update_status(storage, state="analyzing", stage="preprocess", progress={"done": 0, "total": 0}, error=None)
         with stage_log("preprocess", doc_id, name):
             prepared = preprocess(Path(job["file_path"]), job["file_type"], storage, settings)
+            _correct_page_orientations(prepared, storage, engines, name)
 
         stage = "layout"
         update_status(storage, stage="layout")
@@ -83,6 +87,36 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         # 예상하지 못한 오류. 사용자에게는 일반 문장, 로그에는 traceback 을 남긴다
         logger.error(f"예상하지 못한 오류: {type(e).__name__}: {e}", exc_info=True, extra=log_ctx(doc_id, name, stage))
         _fail_document(settings, storage, job, stage, f"internal_error ({type(e).__name__})", user_message("internal_error"))
+
+
+def _correct_page_orientations(prepared: dict, storage: DocStorage, engines, file_name: str) -> None:
+    """OCR 레이아웃 분석 전에 스캔 페이지의 방향·기울기·검출 가능한 원근을 보정한다."""
+    correct = getattr(engines, "correct_page_orientation", None)
+    if not callable(correct) or prepared.get("kind") not in ("image", "pdf"):
+        return
+    for page in prepared.get("pages", []):
+        # 디지털 PDF는 원본 PDF 좌표로 글자를 가져오므로 픽셀만 회전하면 좌표가 맞지 않는다.
+        if prepared["kind"] == "pdf" and page.get("text_layer"):
+            continue
+        image_path = storage.page_image(page["page"])
+        with Image.open(image_path) as image:
+            rgb = np.asarray(image.convert("RGB"))
+        corrected, correction = correct(rgb)
+        page["orientation_correction"] = correction
+        changed = bool(
+            correction.get("right_angle_degrees")
+            or correction.get("skew_degrees")
+            or correction.get("perspective")
+        )
+        if not changed:
+            continue
+        result = Image.fromarray(corrected)
+        result.save(image_path)
+        page["width"], page["height"] = result.size
+        logger.info(
+            f"페이지 {page['page']} 방향 보정: {correction}",
+            extra=log_ctx(storage.doc_id, file_name, "preprocess"),
+        )
 
 
 def _fail_document(settings, storage: DocStorage, job: dict, stage: str, reason: str, message: str) -> None:
