@@ -682,3 +682,26 @@ def test_chart_to_table_stacked_refuses_unread_layer():
                   {"text": ["20대", "30대"][col], "confidence": 0.99, "box": [x - 15, 240, x + 15, 260]}]
     assert chart_to_table(sort_lines(lines), 0.8, img) is None
     assert chart_to_table(sort_lines(lines), 0.8) is not None  # 그림이 없으면 확인할 수 없어 예전처럼 표를 만든다
+
+
+def test_chart_to_table_splits_numbers_read_as_one_line():
+    """
+    실제 사례(묶은 막대 "연도별 학교급 학생 수"): 같은 높이의 막대 값이 "135 129 132 126" 처럼 한 줄로,
+    연도가 "2021 2022" 처럼 한 줄로 읽혀 표를 못 만들었다 (띄어쓰기를 지우고 숫자 하나로 보았다).
+    숫자 여러 개인 줄은 하나씩 나누고, 맨 아래 줄의 연도는 항목 이름으로 쓴다.
+    """
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    def L(t, x0, y, x1):
+        return {"text": t, "confidence": 0.99, "box": [x0, y, x1, y + 20]}
+
+    lines = sort_lines([
+        L("267", 85, 40, 115), L("266", 285, 40, 315),
+        L("135 129", 120, 150, 200), L("132 126", 320, 150, 400),  # 중학교·고등학교 값이 한 줄로
+        L("2021 2022", 110, 260, 340),  # 연도도 한 줄로
+    ])
+    rows = {}
+    for c in chart_to_table(lines, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "계열1", "계열2", "계열3"], 1: ["2021", "267", "135", "129"], 2: ["2022", "266", "132", "126"]}

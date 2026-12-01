@@ -54,9 +54,17 @@ def chart_to_table(lines: list[dict], threshold: float, img: np.ndarray | None =
     img(그림 픽셀)를 주면 계열 이름을 색으로 찾는다: 값마다 막대(누적 막대는 칸) 색을 재서 같은 색 네모가 있는
     범례 줄의 이름을 붙인다 (_legend_by_color_single). 못 맞추면 "계열N" / "아래에서 N번째" 로 둔다.
     """
+    lines = _split_number_lines(lines)
     # 신뢰도 기준 미달 숫자는 뺀다 (실제 사례: 막대 위 마우스 포인터의 빨간 점이 "0"(0.52)으로 읽혀 값 개수가 어긋났다)
     nums = [l for l in lines if _is_number(l["text"]) and (l.get("confidence") is None or l["confidence"] >= threshold)]
     words = [l for l in lines if l["text"].strip() and not _is_number(l["text"])]
+    # 맨 아래 줄의 연도(2021, 2022 …)는 값이 아니라 항목 이름이다 (묶은 막대 "연도별 학생 수")
+    if nums:
+        bottom_row = max(nums, key=_cy)["row"]
+        years = [n for n in nums if n["row"] == bottom_row and _is_year(n["text"])]
+        if len(years) >= 2 and len(years) == sum(n["row"] == bottom_row for n in nums):
+            nums = [n for n in nums if n["row"] != bottom_row]
+            words += years
     if len(nums) < 2 or not words:
         return None
     lowest_num = max(_cy(l) for l in nums)
@@ -228,7 +236,21 @@ def _legend_by_color_single(img: np.ndarray, lines: list[dict], cats: list[dict]
     if any(np.abs(a - b).max() <= 30 for i, a in enumerate(colors) for b in colors[i + 1:]):
         return None
     cat_ids = {id(c) for c in cats}
-    words = [l for l in lines if id(l) not in cat_ids and _LETTER_RE.search(l["text"] or "")]
+    words = []
+    for l in lines:
+        if id(l) in cat_ids or not _LETTER_RE.search(l["text"] or ""):
+            continue
+        # 범례가 한 줄로 읽힌 것("초등학교 중학교 고등학교")은 낱말마다 나눈다 (위치는 글자 수 비율)
+        text = l["text"]
+        chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+        x0, y0, x1, y1 = l["box"]
+        n = max(1, len(text))
+        # 범례 네모를 글자로 잘못 읽은 조각("L"(0.5), "¤")은 뺀다: 신뢰도 0.6 미만이거나, 한글 없이 영문 1글자 이하
+        if (l.get("confidence") or 1.0) < 0.6:
+            continue
+        words += [{**l, "text": text[a:b], "box": [x0 + (x1 - x0) * a / n, y0, x0 + (x1 - x0) * b / n, y1]}
+                  for a, b in chunks
+                  if _HANGUL_RE.search(text[a:b]) or len(re.findall(r"[A-Za-z]", text[a:b])) >= 2]
     rows: list[list[dict]] = []
     for w in sorted(words, key=_cy):
         if rows and abs(_cy(w) - _cy(rows[-1][0])) <= 0.5 * lh:
@@ -248,7 +270,7 @@ def _legend_by_color_single(img: np.ndarray, lines: list[dict], cats: list[dict]
             end = found[left_to_right[k + 1]][0] if k + 1 < len(left_to_right) else float("inf")
             span = [w for w in row if start <= _cx(w) < end and _LETTER_RE.search(w["text"])]
             if len(span) != 1:
-                # 네모 하나에 범례 글자가 둘 이상 걸리면(사이 계열의 네모를 못 찾은 것) 짝이 애매하다 → 포기.
+                # 네모 하나에 범례 낱말이 둘 이상 걸리면(사이 계열의 네모를 못 찾았거나 두 낱말 이름) 짝이 애매하다 → 포기.
                 # 실제 사례(빗금 누적 막대): 흰 바탕 빗금 층의 값을 OCR 이 못 읽어 계열이 2개만 남았고,
                 # 파랑·초록 네모 사이 "문화예술" + "운동" 을 한 이름으로 붙였다
                 break
@@ -262,6 +284,33 @@ def _legend_by_color_single(img: np.ndarray, lines: list[dict], cats: list[dict]
 
 
 _LETTER_RE = re.compile(r"[A-Za-z가-힣]")
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _is_year(text: str) -> bool:
+    t = text.strip()
+    return t.isdigit() and len(t) == 4 and 1900 <= int(t) <= 2100
+
+
+def _split_number_lines(lines: list[dict]) -> list[dict]:
+    """
+    숫자 여러 개가 한 줄로 읽힌 것("135 129", "2021 2022 2023 2024")을 숫자 하나씩으로 나눈다.
+    위치는 글자 수 비율로 나눈다 (OCR 이 글자 위치를 주지 않으므로). 행 번호·신뢰도는 그대로 둔다.
+    실제 사례(묶은 막대 "연도별 학교급 학생 수"): 같은 높이의 막대 값 8개가 한 줄로 읽혔고,
+    _is_number 가 띄어쓰기를 지우고 보아서 "135129…" 숫자 하나로 여겨 표를 만들지 못했다.
+    """
+    out = []
+    for l in lines:
+        text = l["text"] or ""
+        chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+        if len(chunks) < 2 or not all(_NUMBER_RE.match(text[a:b]) for a, b in chunks):
+            out.append(l)
+            continue
+        x0, y0, x1, y1 = l["box"]
+        n = len(text)
+        for a, b in chunks:
+            out.append({**l, "text": text[a:b], "box": [x0 + (x1 - x0) * a / n, y0, x0 + (x1 - x0) * b / n, y1]})
+    return out
 
 
 def _value_layout(values: list[dict]) -> str:
