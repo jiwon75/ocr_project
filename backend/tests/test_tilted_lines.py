@@ -47,3 +47,29 @@ def test_rotate_crop_makes_tilted_line_level():
     img = np.zeros((200, 200, 3), np.uint8)
     out = rotate_crop(img, _poly(100, 100, 120, 30, 30))
     assert out.shape[1] > out.shape[0]  # 바로 세운 줄은 가로로 길다
+
+
+def test_slightly_tilted_long_line_is_read_upright():
+    """2.5° 만 기운 긴 줄도 바로 세워 읽는다. 수평 상자로 자르면 아래 줄까지 들어가 엉뚱하게 읽혔다."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from app.pipeline.processors.common import ocr_lines
+
+    title = [[20, 14], [1850, 94], [1850, 174], [20, 94]]  # 2.5° 기운 긴 제목 (높이 80)
+    sub = [[20, 120], [560, 120], [560, 190], [20, 190]]
+
+    class Engines:
+        def detect_text_polys(self, crop):
+            return [title, sub]
+
+        def recognize(self, images, language):
+            # 줄 높이만큼만 자른 이미지는 제대로, 두 줄이 겹친 큰 이미지는 엉뚱하게 읽는다
+            return [{"text": "[SUBTHAI] NOVAKANE feat Cindercella", "confidence": 0.95} if im.shape[0] < 100 and im.shape[1] > 1000
+                    else {"text": "etolies · 조회수 135만회", "confidence": 0.95} if im.shape[0] < 100
+                    else {"text": "HA OVAKAid", "confidence": 0.55} for im in images]
+
+    ctx = SimpleNamespace(engines=Engines(), language="auto")
+    lines = ocr_lines(ctx, np.zeros((210, 1860, 3), dtype=np.uint8))
+    assert join_lines(lines) == "[SUBTHAI] NOVAKANE feat Cindercella\netolies · 조회수 135만회"

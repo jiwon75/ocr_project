@@ -104,7 +104,7 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     """
     crop 이미지에서 글자 줄을 찾고 인식한다.
     돌려주는 값: [{"text", "confidence", "lang", "box"(crop 기준), "candidates"}] — 읽기 순서로 정렬됨
-    글줄이 비스듬히 기운 사진(5° 넘게)이면 줄마다 바로 세워 읽고, 기운 방향을 기준으로 행을 나눈다.
+    글줄이 비스듬히 기운 사진(1° 넘게)이면 줄마다 바로 세워 읽고, 기운 방향을 기준으로 행을 나눈다.
     (실제 사례: 37° 기운 휴대폰 화면 사진 — 수평 상자로는 여러 줄이 한 행으로 겹쳐 "그림 속 글자" 가 한 덩어리로 나왔다)
     """
     polys = None
@@ -116,7 +116,10 @@ def ocr_lines(ctx: ProcessContext, crop: np.ndarray) -> list[dict]:
     if not boxes:
         return []
     angle = text_angle(polys) if polys else 0.0
-    tilted = abs(angle) > 5
+    # 1° 넘게 기울면 바로 세워 읽는다. 긴 줄은 조금만 기울어도 수평 상자가 아래 줄까지 덮는다
+    # (실제 사례: 2.5° 기운 1800px 곡 제목 — 수평 상자 높이가 줄 높이의 두 배가 되어 아래 "etolies · 조회수" 줄까지 함께 읽혀
+    #  "HA OVAKAid" 로 나왔다(신뢰도 0.55). 예전 기준은 5° 였다)
+    tilted = abs(angle) > 1
     h, w = crop.shape[:2]
     images, kept, kept_polys = [], [], []
     for i, (x1, y1, x2, y2) in enumerate(boxes):
