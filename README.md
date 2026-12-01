@@ -17,7 +17,7 @@
 |---|---|---|---|
 | 1 | `block_id`·`order` 는 1단계에서만 정하고 절대 바꾸지 않는다. 실패 블록도 그 자리에 남긴다 | `pipeline/layout.py` (유일하게 번호를 만드는 곳), `pipeline/structure.py` (status 만 바꿀 수 있게 막음) | `tests/test_rules.py` |
 | 2 | 잘못된 글자는 고치지 않고 `[추출 실패: p1-b003]` 로 표시. 원본·confidence 보존, 사용자 수정은 `edited_text` 에 따로 | `processors/common.py` `judge_text`, `merge.py` | `tests/test_rules.py` |
-| 3 | 위치를 모르면 `"bbox": null` (HWP 등). 프론트는 상자를 그리지 않음 | `layout.py` `_hwp_structure`, `PageViewer.jsx` | `tests/test_rules.py` |
+| 3 | 위치를 모르면 `"bbox": null` (HWP 등). 프론트는 상자를 그리지 않고, HWP 는 원문 미리보기로 보여 줌 | `layout.py` `_hwp_structure`, `PageViewer.jsx` | `tests/test_rules.py` |
 | 4 | 설정은 `.env` 에. `.env` 는 git 에 올리지 않고 `.env.example` 만 올림 | `app/config.py`, `src/config.js` | `tests/test_rules.py` (`.env.example` 항목 = Settings 항목인지까지 검사) |
 
 ---
@@ -69,7 +69,8 @@
 
 HWPX(zip 안의 XML)는 문단·제목 스타일·표(병합 셀)·머리말·그림을 읽습니다.
 HWP(바이너리)는 문단·표(병합 셀)·머리말·그림을 읽습니다. 그림은 그림 목록(DocInfo)의 번호로 그림 파일(`BinData/BIN0001.jpg`)을 찾아 꺼내며, wmf 같은 벡터 그림은 자리표시자만 남깁니다.
-두 형식 모두 **표 칸 안에 넣은 그림**(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼냅니다. 그림 속 글자는 PDF 그림처럼 OCR 로 읽지만, 레이아웃 모델을 거치지 않아 그래프 → 표 변환은 하지 않습니다. 배포용·암호 문서는 안내 문장과 함께 실패 처리합니다.
+두 형식 모두 **표 칸 안에 넣은 그림**(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼냅니다. 칸 글자 없이 그림만 담던 표(그림 틀)는 빈 표 대신 그림만 남깁니다. 그림 속 글자는 PDF 그림처럼 OCR 로 읽고(여러 열이 있는 인포그래픽은 열 단위 순서로: 가장 넓은 빈 틈 하나씩 나누는 XY-cut, `image._sort_image_reading_order`. 그래프로 분류된 그림은 값·눈금이 한 줄에 나란히 읽히도록 예전 줄 순서), 레이아웃 모델을 거치지 않아 그래프 → 표 변환은 하지 않습니다. 배포용·암호 문서는 안내 문장과 함께 실패 처리합니다.
+결과 화면 왼쪽에는 페이지 그림 대신 **한글 원문 미리보기**(파싱한 문단·표·그림을 순서대로)를 보여 줍니다 (`PageViewer.jsx` hwp-preview). (LibreOffice 로 PDF 를 만들어 보여 주는 방법도 실험했으나, Java·HWP 확장·한글 글꼴 설정까지 PC 마다 필요하고 그래도 원본과 모양이 달라 쓰지 않았습니다)
 
 ### 시간 제한(30초)을 "실제로 멈추는" 방법
 
@@ -261,6 +262,8 @@ ollama pull gemma4:e2b   # 처음 한 번 (이미 있으면 생략). 맥은 hf.c
 | `AI_OCR_MAX_IMAGE_SIDE` | 1600 | AI OCR 로 보내는 이미지의 긴 변 최대 픽셀. 넘으면 줄여서 보냄 (qwen 계열의 컨텍스트 초과 방지) |
 | `AI_OCR_UPSCALE_BELOW` / `AI_OCR_UPSCALE_TARGET_SIDE` | 1000 / 1200 | 작은 블록은 긴 변이 기준보다 짧으면 AI OCR 전에 최대 3배, 목표 크기까지 확대하고 약하게 선명하게 한다. 원본에 없던 세부 정보까지 복원하는 것은 아니며, 인식 결과가 좋아지는지 비교가 필요하다. 0 이면 확대하지 않음 |
 | `AI_OCR_NUM_CTX` | 8192 | AI OCR 요청의 최대 토큰 수 (Ollama 기본 4096) |
+| `AI_OCR_SPLIT_IMAGES` | true | 글자가 많은 그림 블록을 칸·카드 조각으로 나눠 조각마다 AI 에 보내고 자른 순서대로 이어 붙임 (그림 전체를 보내면 작은 글씨가 뭉개지고 중간을 빼먹음). 조각마다 한 번씩 부르므로 느려짐 |
+| `AI_OCR_SPLIT_MAX_LINES` | 12 | 조각 하나의 PaddleOCR 줄 수가 이 값 이하가 될 때까지 나눔. 표·글 블록은 나누지 않음 |
 | `OLLAMA_TIMEOUT_SEC` | 300 | 요청 하나 최대 대기 시간 |
 | `LLM_CHUNK_CHARS` | 2500 | 긴 문서를 이 글자 수씩 나눠 보낸다 (요약은 부분 요약 → 합치기) |
 | `LLM_CORRECTION_MIN_SIMILARITY` | 0.6 | 교정 제안이 원래 글자와 (자모 기준) 이만큼 닮아야 받아 준다 |

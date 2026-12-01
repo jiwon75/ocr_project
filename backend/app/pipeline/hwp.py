@@ -147,9 +147,8 @@ def _hwpx_paragraph(p, styles, zf, names) -> list[dict]:
                 buf.append(_hwpx_t_text(child))
             elif name == "tbl":
                 flush()
-                blocks.append(_hwpx_table(child))
-                # 표 칸 안에 넣은 그림(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼낸다
-                blocks.extend(_hwpx_picture(pic, zf, names) for pic in child.iter() if _local(pic.tag) == "pic")
+                pics = [_hwpx_picture(pic, zf, names) for pic in child.iter() if _local(pic.tag) == "pic"]
+                blocks.extend(_table_with_pictures(_hwpx_table(child), pics))
             elif name == "pic":
                 flush()
                 blocks.append(_hwpx_picture(child, zf, names))
@@ -198,6 +197,18 @@ def _hwpx_table(tbl) -> dict:
     n_rows = int(_attr(tbl, "rowCnt", 0)) or (max((c["row"] + c["rowspan"] for c in cells), default=0))
     n_cols = int(_attr(tbl, "colCnt", 0)) or (max((c["col"] + c["colspan"] for c in cells), default=0))
     return {"type": "table", "label": "hwp:table", "table": {"n_rows": n_rows, "n_cols": n_cols, "cells": cells}}
+
+
+def _table_with_pictures(table: dict, pictures: list[dict]) -> list[dict]:
+    """
+    표 칸 안에 넣은 그림(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼낸다.
+    칸 글자가 하나도 없이 그림만 담던 표(그림을 놓으려고 쓴 틀)는 빈 표 블록이 되므로 빼고 그림만 남긴다.
+    실제 사례: 정부 보도자료 .hwp 의 인포그래픽이 1×1 표 안에 들어 있어, 그림을 꺼내고 나니 빈 표만 남았다.
+    """
+    cells = table["table"]["cells"]
+    if pictures and not any((c.get("text") or "").strip() for c in cells):
+        return pictures
+    return [table, *pictures]
 
 
 def _hwpx_picture(pic, zf, names) -> dict:
@@ -415,9 +426,7 @@ def parse_hwp_records(data: bytes, bin_items: dict | None = None) -> list[dict]:
             ctrl = _ctrl_id(payload)
             if ctrl == "tbl ":
                 flush()
-                blocks.append(_hwp_table(sub))
-                # 표 칸 안에 넣은 그림(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼낸다
-                blocks.extend(_hwp_pictures(sub, bin_items))
+                blocks.extend(_table_with_pictures(_hwp_table(sub), _hwp_pictures(sub, bin_items)))
             elif ctrl in ("head", "foot"):
                 text = "\n".join(decode_para_text(d) for t, _, d in sub if t == TAG_PARA_TEXT).strip()
                 if text:

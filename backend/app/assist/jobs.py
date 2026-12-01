@@ -15,6 +15,7 @@ assist/{kind}.json 모양
   summary     → "summary", "chunks"
   corrections → "suggestions", "rejected", "chunks"
 """
+import io
 import threading
 
 from PIL import Image
@@ -23,6 +24,7 @@ from app.assist import core, ollama
 from app.logger import log_ctx, logger
 from app.pipeline.merge import load_results, table_to_tsv
 from app.pipeline.processors.common import now
+from app.pipeline.processors.image import split_image_regions
 from app.pipeline.storage import DocStorage, read_json, write_json
 from app.pipeline.structure import load_structure
 
@@ -171,7 +173,7 @@ def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path
         table = results[block_id].get("table") or {}
         table_shape = f" 표는 {table.get('n_rows', 0)}행 {table.get('n_cols', 0)}열을 유지하고 병합된 칸은 빈칸으로 두세요." if block["type"] == "table" else ""
         prompt = f"첨부한 {kind_hint} 이미지에서 글자만 정확히 옮겨 적어 주세요.{table_shape} 블록 ID: {block_id}"
-        recognized = ollama.chat_image(settings, OCR_SYSTEM, prompt, storage.block_image(block_id).read_bytes()).strip()
+        recognized = _recognize(settings, prompt, storage.block_image(block_id), block, results[block_id])
         candidate = {"block_id": block_id, "type": block["type"], "original": original,
                      "recognized": recognized, "applied": False, "applicable": bool(recognized)}
         if block["type"] == "table":
@@ -186,6 +188,33 @@ def _run_ocr(settings, storage: DocStorage, structure: dict, results: dict, path
         progress = {"done": len(candidates), "total": len(targets)}
         write_json(path, {**base, "candidates": candidates, "progress": progress, "skipped_text_layer": skipped})
     return {"candidates": candidates, "progress": progress, "total": len(targets), "skipped_text_layer": skipped}
+
+
+def _recognize(settings, prompt: str, image_path, block: dict, result: dict) -> str:
+    """
+    블록 이미지를 비전 모델로 읽는다. 글자가 많은 그림 블록은 칸·카드 조각으로 나눠(전처리) 조각마다 읽고,
+    우리가 자른 순서대로 이어 붙인다(후처리). 순서를 모델이 아니라 우리가 정한다.
+    표 블록은 행·열을 지켜야 해서, 글 블록은 이미 작아서 나누지 않는다.
+    """
+    image = image_path.read_bytes()
+    lines = result.get("lines") or []
+    if (block["type"] != "image" or not getattr(settings, "AI_OCR_SPLIT_IMAGES", False)
+            or len(lines) <= settings.AI_OCR_SPLIT_MAX_LINES):
+        return ollama.chat_image(settings, OCR_SYSTEM, prompt, image).strip()
+    with Image.open(image_path) as img:
+        img = img.convert("RGB")
+        regions = split_image_regions(lines, img.width, img.height, settings.AI_OCR_SPLIT_MAX_LINES)
+        if len(regions) <= 1:
+            return ollama.chat_image(settings, OCR_SYSTEM, prompt, image).strip()
+        parts = []
+        for k, (x0, y0, x1, y1) in enumerate(regions, start=1):
+            buf = io.BytesIO()
+            img.crop((round(x0), round(y0), round(x1), round(y1))).save(buf, format="PNG")
+            piece = f"{prompt} (그림을 나눈 {len(regions)}조각 중 {k}번째 조각입니다. 이 조각에 보이는 글자만 옮겨 적으세요.)"
+            text = ollama.chat_image(settings, OCR_SYSTEM, piece, buf.getvalue()).strip()
+            if text:
+                parts.append(text)
+    return "\n".join(parts)
 
 
 def _skip_text_layer(settings, block: dict) -> bool:
