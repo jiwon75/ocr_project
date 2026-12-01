@@ -261,3 +261,43 @@ def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
         base = 1 + max((l["row"] for l in out), default=-1)
         out += [{**l, "row": base + l["row"]} for l in leaf]
     return out
+
+
+def split_image_regions(lines: list[dict], width: int, height: int, max_lines: int) -> list[list[float]]:
+    """
+    AI OCR 전처리: 글자가 많은 그림을 칸·카드 조각으로 나눈다. 돌려주는 값: 읽기 순서대로 조각 영역 [x0, y0, x1, y1].
+    _sort_image_reading_order 와 같은 방법(가장 넓은 빈 틈 하나씩)으로 자르되, 조각의 줄 수가 max_lines 이하가 되면 멈춘다.
+    조각 경계는 틈의 가운데라서, PaddleOCR 이 못 읽은 글자도 그 조각 안에 들어가 AI 가 읽을 기회가 생긴다.
+    나눌 필요가 없거나(줄 수가 적거나 틈이 없으면) 그림 전체 하나를 돌려준다.
+
+    [왜] 비전 모델은 그림 전체를 정해진 크기로 줄여 보므로, 글자가 빽빽한 인포그래픽(줄 81개)을 통째로 보내면
+    작은 글씨가 뭉개지고 긴 답을 쓰다 중간을 빼먹었다 (실제 사례: 보도자료 "2020 적극행정 주요사례").
+    조각마다 보내면 글씨가 크게 보이고 답이 짧아진다.
+    """
+    whole = [[0.0, 0.0, float(width), float(height)]]
+    if len(lines) <= max_lines:
+        return whole
+    heights = sorted(max(1.0, l["box"][3] - l["box"][1]) for l in lines)
+    lh = heights[len(heights) // 2]
+
+    def cut(rect: list[float], group: list[dict]) -> list[list[float]]:
+        if len(group) <= max_lines:
+            return [rect]
+        yg = _widest_gap([(l["box"][1], l["box"][3]) for l in group])
+        xg = _widest_gap([(l["box"][0], l["box"][2]) for l in group])
+        yw = yg[1] - yg[0] if yg and yg[1] - yg[0] >= 0.5 * lh else 0
+        xw = xg[1] - xg[0] if xg and xg[1] - xg[0] >= 1.5 * lh else 0
+        if not yw and not xw:
+            return [rect]
+        mid, axis = ((yg[0] + yg[1]) / 2, 1) if yw >= xw else ((xg[0] + xg[1]) / 2, 0)
+        first = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 < mid]
+        rest = [l for l in group if (l["box"][axis] + l["box"][axis + 2]) / 2 >= mid]
+        a, b = list(rect), list(rect)
+        a[axis + 2], b[axis] = mid, mid
+        return cut(a, first) + cut(b, rest)
+
+    regions = cut(whole[0], lines)
+    # 경계에 걸친 글자가 잘리지 않게 조각을 줄 두께의 절반만큼 넓혀 조금씩 겹치게 한다
+    pad = 0.5 * lh
+    return [[max(0.0, r[0] - pad), max(0.0, r[1] - pad), min(float(width), r[2] + pad), min(float(height), r[3] + pad)]
+            for r in regions]
