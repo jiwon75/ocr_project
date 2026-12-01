@@ -24,6 +24,7 @@ PaddleOCR 모델들을 불러오고, 파이프라인이 쓰기 쉬운 함수 4�
 """
 import os
 import re
+import logging
 
 import numpy as np
 
@@ -31,6 +32,7 @@ import numpy as np
 LANGUAGES = ("auto", "ko", "en")
 
 _HANGUL_RE = re.compile(r"[가-힣]")
+_LOGGER = logging.getLogger(__name__)
 
 
 def pick_language(cands: dict[str, dict], ko_threshold: float) -> str:
@@ -76,6 +78,15 @@ class PaddleEngines:
             "en": TextRecognition(model_name=settings.TEXT_REC_MODEL_EN),
         }
         self.table_model = TableStructureRecognition(model_name=settings.TABLE_MODEL)
+        # 페이지가 실제로 옆으로 저장된 경우를 위한 별도 방향 판별기다.
+        # 선택 기능이므로 모델 파일/초기화에 문제가 있어도 기존 OCR 처리는 계속 가능하게 한다.
+        try:
+            from paddleocr import DocImgOrientationClassification
+
+            self.orientation_model = DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
+        except Exception as exc:
+            self.orientation_model = None
+            _LOGGER.warning("문서 방향 판별 모델을 사용할 수 없어 자동 회전을 건너뜁니다: %s: %s", type(exc).__name__, exc)
         self._warm_up()
 
     def _warm_up(self):
@@ -89,6 +100,124 @@ class PaddleEngines:
         self.detect_text(blank)
         self.recognize([blank], "auto")
         self.table_structure(blank)
+        if self.orientation_model is not None:
+            self.correct_page_orientation(blank)
+
+    def correct_page_orientation(self, page_rgb: np.ndarray) -> tuple[np.ndarray, dict]:
+        """90도 방향, 촬영 원근, 글줄 기울기를 보정한 RGB 페이지와 보정 내역을 반환."""
+        from PIL import Image
+
+        corrected = page_rgb
+        info = {"right_angle_degrees": 0, "skew_degrees": 0.0, "perspective": False}
+
+        if self.orientation_model is not None:
+            try:
+                results = self.orientation_model.predict(self._bgr(corrected), batch_size=1)
+                if results:
+                    result = results[0].json["res"]
+                    angle = int(result["label_names"][0]) % 360
+                    scores = result.get("scores", [])
+                    confidence = float(scores[0]) if len(scores) else 0.0
+                    if angle in (90, 180, 270) and confidence >= 0.85:
+                        corrected = np.asarray(Image.fromarray(corrected).rotate(angle, expand=True, fillcolor=(255, 255, 255)).convert("RGB"))
+                        info["right_angle_degrees"] = angle
+            except Exception as exc:
+                _LOGGER.warning("문서 방향 판별에 실패해 기울기 보정만 시도합니다: %s: %s", type(exc).__name__, exc)
+
+        corrected, perspective = self._correct_perspective(corrected)
+        info["perspective"] = perspective
+
+        # 텍스트 검출 상자의 긴 변으로 글줄의 기울기를 추정한다. 여러 줄이 같은 각도를 가리킬 때만 회전한다.
+        skew = self._estimate_text_skew(corrected)
+        if skew is not None and abs(skew) >= 1.5:
+            corrected = np.asarray(Image.fromarray(corrected).rotate(skew, expand=True, fillcolor=(255, 255, 255)).convert("RGB"))
+            info["skew_degrees"] = round(skew, 2)
+        return corrected, info
+
+    def _estimate_text_skew(self, page_rgb: np.ndarray) -> float | None:
+        """텍스트 검출 사각형들의 주된 기울기(보정 방향)를 추정한다."""
+        try:
+            results = self.det_model.predict(self._bgr(page_rgb), batch_size=1)
+            polys = results[0].json["res"].get("dt_polys", []) if results else []
+            angles = []
+            for poly in polys:
+                points = np.asarray(poly, dtype=float).reshape(-1, 2)
+                if len(points) < 4:
+                    continue
+                edges = np.roll(points, -1, axis=0) - points
+                lengths = np.linalg.norm(edges, axis=1)
+                long_edge = int(np.argmax(lengths))
+                if lengths[long_edge] < 24 or lengths[long_edge] / max(float(np.min(lengths)), 1.0) < 1.35:
+                    continue
+                dx, dy = edges[long_edge]
+                # 이미지 좌표에서 아래쪽으로 기우는 줄은 양수이며 PIL 의 양수 회전으로 수평에 맞춘다.
+                angle = float(np.degrees(np.arctan2(dy, dx)))
+                angle = (angle + 90) % 180 - 90
+                if abs(angle) <= 60:
+                    angles.append(angle)
+            if len(angles) < 3:
+                return None
+            median = float(np.median(angles))
+            deviations = np.abs(np.asarray(angles) - median)
+            inliers = [a for a, deviation in zip(angles, deviations) if deviation <= 6.0]
+            if len(inliers) < max(3, int(len(angles) * 0.45)):
+                return None
+            estimate = float(np.median(inliers))
+            # 너무 큰 값은 휘어진 글줄이나 다른 구조를 잡았을 가능성이 높아 자동 회전하지 않는다.
+            return estimate if abs(estimate) <= 60 else None
+        except Exception as exc:
+            _LOGGER.warning("글줄 기울기 추정에 실패했습니다: %s: %s", type(exc).__name__, exc)
+            return None
+
+    @staticmethod
+    def _correct_perspective(page_rgb: np.ndarray) -> tuple[np.ndarray, bool]:
+        """뚜렷하게 보이는 문서/화면의 사각 테두리가 있을 때만 사각형으로 펴 준다."""
+        try:
+            import cv2
+
+            height, width = page_rgb.shape[:2]
+            scale = min(1.0, 1000.0 / max(height, width))
+            small = cv2.resize(page_rgb, None, fx=scale, fy=scale) if scale < 1 else page_rgb
+            gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+            gray = cv2.GaussianBlur(gray, (5, 5), 0)
+            edges = cv2.Canny(gray, 35, 110)
+            edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+            contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            image_area = small.shape[0] * small.shape[1]
+            quad = None
+            for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:30]:
+                area = cv2.contourArea(contour)
+                if not image_area * 0.25 <= area <= image_area * 0.94:
+                    continue
+                approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+                if len(approx) == 4 and cv2.isContourConvex(approx):
+                    quad = approx.reshape(4, 2).astype(np.float32) / scale
+                    break
+            if quad is None:
+                return page_rgb, False
+
+            # 네 모서리를 좌상·우상·우하·좌하 순으로 정렬한다.
+            sums, diffs = quad.sum(axis=1), np.diff(quad, axis=1).reshape(-1)
+            src = np.array([
+                quad[np.argmin(sums)], quad[np.argmin(diffs)],
+                quad[np.argmax(sums)], quad[np.argmax(diffs)],
+            ], dtype=np.float32)
+            if len(np.unique(src, axis=0)) != 4:
+                return page_rgb, False
+            tl, tr, br, bl = src
+            out_w = int(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl)))
+            out_h = int(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr)))
+            aspect = out_w / max(out_h, 1)
+            if (out_w < 64 or out_h < 64 or out_w * out_h < width * height * 0.15
+                    or out_w * out_h > width * height * 1.5 or not 0.35 <= aspect <= 2.8):
+                return page_rgb, False
+            dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype=np.float32)
+            matrix = cv2.getPerspectiveTransform(src, dst)
+            warped = cv2.warpPerspective(page_rgb, matrix, (out_w, out_h), borderMode=cv2.BORDER_REPLICATE)
+            return warped, True
+        except Exception as exc:
+            _LOGGER.warning("문서 원근 보정에 실패했습니다: %s: %s", type(exc).__name__, exc)
+            return page_rgb, False
 
     @staticmethod
     def _bgr(image_rgb: np.ndarray) -> np.ndarray:
