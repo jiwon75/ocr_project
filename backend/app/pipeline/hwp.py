@@ -148,6 +148,8 @@ def _hwpx_paragraph(p, styles, zf, names) -> list[dict]:
             elif name == "tbl":
                 flush()
                 blocks.append(_hwpx_table(child))
+                # 표 칸 안에 넣은 그림(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼낸다
+                blocks.extend(_hwpx_picture(pic, zf, names) for pic in child.iter() if _local(pic.tag) == "pic")
             elif name == "pic":
                 flush()
                 blocks.append(_hwpx_picture(child, zf, names))
@@ -219,6 +221,7 @@ def _hwpx_picture(pic, zf, names) -> dict:
 # =====================================================================
 
 # 레코드 태그 번호 (한컴 "한글 문서 파일 형식 5.0" 공개 문서 기준). HWPTAG_BEGIN = 16
+TAG_BIN_DATA = 18  # DocInfo 안: 그림 파일(BinData) 목록. 나오는 순서가 그림 번호(1부터)
 TAG_PARA_HEADER = 66
 TAG_PARA_TEXT = 67
 TAG_CTRL_HEADER = 71
@@ -254,6 +257,7 @@ def parse_hwp(path) -> list[dict]:
             ("/".join(e) for e in ole.listdir() if len(e) == 2 and e[0] == "BodyText" and e[1].startswith("Section")),
             key=lambda n: int(re.sub(r"\D", "", n.split("/")[1]) or 0),
         )
+        bin_items = _bin_items(ole, compressed)
         blocks: list[dict] = []
         for name in sections:
             data = ole.openstream(name).read()
@@ -263,8 +267,69 @@ def parse_hwp(path) -> list[dict]:
                     data = zlib.decompress(data, -15)
                 except zlib.error as e:
                     raise PipelineError("preprocess", "corrupted_file", user_message("corrupted_file")) from e
-            blocks.extend(parse_hwp_records(data))
+            blocks.extend(parse_hwp_records(data, bin_items))
         return blocks
+
+
+# 화면에 보여 주고 OCR 할 수 있는 그림 형식 (Pillow 로 열 수 있는 것). wmf/emf 같은 벡터 그림은 자리만 남긴다
+_IMAGE_EXTS = {"jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff"}
+
+
+def _bin_items(ole, doc_compressed: bool) -> dict[int, tuple[bytes, str]]:
+    """
+    DocInfo 의 BIN_DATA 목록 → {그림 번호: (그림 파일 바이트, 확장자)}.
+    BIN_DATA: 속성(UINT16) + 파일 번호(UINT16) + 확장자 길이(WORD) + 확장자(UTF-16). 파일은 BinData/BIN0001.jpg (번호는 16진수 4자리).
+    속성 아래 4비트 = 종류(1 = 문서 안에 넣은 그림), 5~6번째 비트 = 압축(0 = 문서 설정 따름, 1 = 압축, 2 = 압축 안 함).
+    실제 사례(정부 보도자료 .hwp): jpg 는 "압축 안 함", bmp 는 "문서 설정 따름(압축)" 으로 섞여 있었다.
+    읽을 수 없는 항목은 빼고 넘어간다 (그림 블록은 이미지 없이 자리만 남는다).
+    """
+    if not ole.exists("DocInfo"):
+        return {}
+    data = ole.openstream("DocInfo").read()
+    if doc_compressed:
+        try:
+            data = zlib.decompress(data, -15)
+        except zlib.error:
+            return {}
+    items: dict[int, tuple[bytes, str]] = {}
+    n = 0
+    for tag, _, d in read_records(data):
+        if tag != TAG_BIN_DATA or len(d) < 2:
+            continue
+        n += 1  # 그림이 가리키는 번호는 BIN_DATA 가 나온 순서다
+        attr = struct.unpack_from("<H", d, 0)[0]
+        if attr & 0xF not in (1, 2) or len(d) < 6:  # 0 = 바깥 파일 연결(파일이 문서 안에 없음)
+            continue
+        bin_id, ext_len = struct.unpack_from("<HH", d, 2)
+        ext = d[6:6 + 2 * ext_len].decode("utf-16-le", "ignore").lower()
+        stream = f"BinData/BIN{bin_id:04X}.{ext}"
+        if ext not in _IMAGE_EXTS or not ole.exists(stream):
+            continue
+        raw = ole.openstream(stream).read()
+        mode = (attr >> 4) & 0x3
+        if mode == 1 or (mode == 0 and doc_compressed):
+            try:
+                raw = zlib.decompress(raw, -15)
+            except zlib.error:
+                pass  # 압축 표시와 달리 그대로 저장된 경우도 있어 원본을 쓴다
+        items[n] = (raw, "jpg" if ext == "jpeg" else ext)
+    return items
+
+
+def _hwp_pictures(sub, bin_items: dict | None) -> list[dict]:
+    """
+    자식 레코드들 속 그림(SHAPE_COMPONENT_PICTURE)마다 그림 블록. 그림 번호(BinItem ID)는 기록의 71번째 바이트(UINT16).
+    (테두리 색·두께·속성 12바이트 + 테두리 꼭짓점 32 + 자르기 16 + 안쪽 여백 8 + 밝기·명암·효과 3 = 71)
+    """
+    out = []
+    for tag, _, d in sub:
+        if tag != TAG_SHAPE_PICTURE:
+            continue
+        data, ext = None, None
+        if bin_items and len(d) >= 73:
+            data, ext = bin_items.get(struct.unpack_from("<H", d, 71)[0], (None, None))
+        out.append({"type": "image", "label": "hwp:picture", "image_bytes": data, "image_ext": ext})
+    return out
 
 
 def read_records(data: bytes) -> list[tuple[int, int, bytes]]:
@@ -324,8 +389,9 @@ def _subtree_end(records, i: int) -> int:
     return j
 
 
-def parse_hwp_records(data: bytes) -> list[dict]:
-    """압축을 푼 BodyText 섹션 하나를 블록 목록으로 바꾼다. (테스트에서 직접 부를 수 있게 따로 뺐다)"""
+def parse_hwp_records(data: bytes, bin_items: dict | None = None) -> list[dict]:
+    """압축을 푼 BodyText 섹션 하나를 블록 목록으로 바꾼다. (테스트에서 직접 부를 수 있게 따로 뺐다)
+    bin_items: {그림 번호: (그림 바이트, 확장자)} (_bin_items). 없으면 그림 블록은 이미지 없이 자리만 남는다."""
     records = read_records(data)
     blocks: list[dict] = []
     pending: list[str] = []
@@ -350,6 +416,8 @@ def parse_hwp_records(data: bytes) -> list[dict]:
             if ctrl == "tbl ":
                 flush()
                 blocks.append(_hwp_table(sub))
+                # 표 칸 안에 넣은 그림(보도자료 인포그래픽 등)은 표 바로 뒤에 그림 블록으로 꺼낸다
+                blocks.extend(_hwp_pictures(sub, bin_items))
             elif ctrl in ("head", "foot"):
                 text = "\n".join(decode_para_text(d) for t, _, d in sub if t == TAG_PARA_TEXT).strip()
                 if text:
@@ -358,8 +426,8 @@ def parse_hwp_records(data: bytes) -> list[dict]:
             elif ctrl == "gso ":
                 flush()
                 if any(t == TAG_SHAPE_PICTURE for t, _, _ in sub):
-                    # 그림 데이터(BinData)와의 연결 정보는 해석하지 않으므로 이미지 바이트는 없다
-                    blocks.append({"type": "image", "label": "hwp:picture", "image_bytes": None, "image_ext": None})
+                    # 묶음 개체(그림 여러 장)일 수 있어 그림마다 블록을 만든다
+                    blocks.extend(_hwp_pictures(sub, bin_items))
                 else:
                     text = "\n".join(decode_para_text(d) for t, _, d in sub if t == TAG_PARA_TEXT).strip()
                     if text:

@@ -236,3 +236,108 @@ def test_punctuation_only_text_layer_falls_back_to_ocr(tmp_path):
         assert source == "text-layer" and "본문" in lines[0]["text"]
     finally:
         common.ocr_lines = orig
+
+
+# ---------------- HWP 그림 (표 안의 그림, 그림 파일 연결) ----------------
+
+_JPG = b"\xff\xd8\xff\xe0" + b"jpgdata"
+
+
+def _picture_rec(level, bin_id):
+    """그림 기록(SHAPE_COMPONENT_PICTURE): 71번째 바이트에 그림 번호(UINT16)."""
+    return _record(85, level, b"\0" * 71 + struct.pack("<H", bin_id) + b"\0" * 18)
+
+
+def test_hwp_picture_inside_table_cell():
+    """
+    실제 사례(정부 보도자료 .hwp): 인포그래픽 그림이 표 칸 안에 들어 있어 그림 블록이 하나도 나오지 않았다.
+    표 칸 안의 그림은 표 바로 뒤에 그림 블록으로 꺼내고, 그림 번호로 그림 파일을 찾아 담는다.
+    """
+    data = b"".join([
+        _record(66, 0, b"\0" * 8),
+        _record(71, 1, b"tbl "[::-1] + b"\0" * 4),
+        _record(77, 2, struct.pack("<IHH", 0, 1, 1)),
+        _record(72, 2, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHHH", 0, 0, 1, 1) + b"\0" * 8),
+        _record(66, 2, b"\0" * 8),
+        _record(67, 3, _text("칸 글자")),
+        _record(71, 3, b"gso "[::-1] + b"\0" * 4),  # 칸 안의 그림 개체
+        _picture_rec(5, 1),
+        _record(66, 0, b"\0" * 8),
+        _record(67, 1, _text("표 다음 문단\r")),
+    ])
+    blocks = parse_hwp_records(data, {1: (_JPG, "jpg")})
+    assert [b["type"] for b in blocks] == ["table", "image", "text"]
+    assert blocks[0]["table"]["cells"][0]["text"] == "칸 글자"  # 표 글자는 그대로
+    assert blocks[1]["image_bytes"] == _JPG and blocks[1]["image_ext"] == "jpg"
+
+
+def test_hwp_group_of_pictures_and_missing_file():
+    """묶음 개체 안의 그림은 그림마다 블록. 그림 파일을 못 찾으면 이미지 없이 자리만 남긴다 (지금까지와 같은 동작)."""
+    data = b"".join([
+        _record(66, 0, b"\0" * 8),
+        _record(71, 1, b"gso "[::-1] + b"\0" * 4),
+        _picture_rec(3, 1),
+        _picture_rec(3, 9),  # 없는 번호
+    ])
+    blocks = parse_hwp_records(data, {1: (_JPG, "jpg")})
+    assert [(b["type"], b["image_bytes"]) for b in blocks] == [("image", _JPG), ("image", None)]
+    assert parse_hwp_records(data)[0]["image_bytes"] is None  # 그림 목록 없이 부르면 자리만
+
+
+class _FakeOle:
+    def __init__(self, streams):
+        self.streams = streams
+
+    def exists(self, name):
+        return name in self.streams
+
+    def openstream(self, name):
+        import io
+
+        return io.BytesIO(self.streams[name])
+
+
+def _bin_data(attr, bin_id, ext):
+    return _record(18, 0, struct.pack("<HHH", attr, bin_id, len(ext)) + _text(ext))
+
+
+def test_hwp_bin_items_compression_modes():
+    """
+    그림 목록(DocInfo BIN_DATA) → {그림 번호: (바이트, 확장자)}. 번호는 나온 순서(1부터), 파일 이름은 16진수 4자리.
+    실제 사례: jpg 는 "압축 안 함"(속성 0x21), bmp 는 "문서 설정 따름"(0x01, 문서가 압축이면 압축)으로 섞여 있었다.
+    바깥 파일 연결(종류 0)과 벡터 그림(wmf)은 뺀다.
+    """
+    import zlib
+
+    from app.pipeline.hwp import _bin_items
+
+    bmp = b"BM" + b"\0" * 20
+    comp = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed_bmp = comp.compress(bmp) + comp.flush()
+    doc_info = b"".join([_bin_data(0x21, 1, "jpg"), _bin_data(0x01, 2, "bmp"), _bin_data(0x00, 3, "png"),
+                         _bin_data(0x01, 0x0A, "wmf")])
+    comp = zlib.compressobj(9, zlib.DEFLATED, -15)
+    ole = _FakeOle({"DocInfo": comp.compress(doc_info) + comp.flush(), "BinData/BIN0001.jpg": _JPG,
+                    "BinData/BIN0002.bmp": packed_bmp, "BinData/BIN000A.wmf": b"wmf"})
+    assert _bin_items(ole, doc_compressed=True) == {1: (_JPG, "jpg"), 2: (bmp, "bmp")}
+
+
+def test_hwpx_picture_inside_table_cell(tmp_path):
+    """HWPX 도 표 칸 안의 그림을 표 바로 뒤에 그림 블록으로 꺼낸다."""
+    import zipfile
+
+    hp = "http://www.hancom.co.kr/hwpml/2011/paragraph"
+    hc = "http://www.hancom.co.kr/hwpml/2011/core"
+    cell = ('<hp:tc><hp:subList><hp:p><hp:run><hp:t>칸</hp:t>'
+            f'<hp:pic><hc:img xmlns:hc="{hc}" binaryItemIDRef="image1"/></hp:pic></hp:run></hp:p></hp:subList>'
+            '<hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/></hp:tc>')
+    section = (f'<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="{hp}">'
+               f'<hp:p><hp:run><hp:tbl rowCnt="1" colCnt="1"><hp:tr>{cell}</hp:tr></hp:tbl></hp:run></hp:p></hs:sec>')
+    path = tmp_path / "pic.hwpx"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/hwp+zip")
+        zf.writestr("Contents/section0.xml", section)
+        zf.writestr("BinData/image1.png", b"\x89PNG\r\n\x1a\nxx")
+    blocks = parse_hwpx(path)
+    assert [b["type"] for b in blocks] == ["table", "image"]
+    assert blocks[1]["image_bytes"].startswith(b"\x89PNG") and blocks[1]["image_ext"] == "png"
