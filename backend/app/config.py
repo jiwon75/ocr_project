@@ -143,6 +143,9 @@ class Settings(BaseSettings):
     # 사진 전체 같은 큰 블록은 이미지 하나만으로 수천 토큰이 되어 "exceeds the available context size" 오류가 났다
     # (2026-11-30, qwen3-vl:4b). gemma 는 이미지 크기와 상관없이 토큰 수가 거의 같아 영향이 작다. 0 이면 줄이지 않음
     AI_OCR_MAX_IMAGE_SIDE: int = 1600
+    # 작은 글자 블록을 AI에 보내기 전에 키울 기준과 목표 크기. 0 으로 두면 확대하지 않는다.
+    AI_OCR_UPSCALE_BELOW: int = 1000
+    AI_OCR_UPSCALE_TARGET_SIDE: int = 1200
     # AI OCR 요청 하나가 쓸 수 있는 최대 토큰 수(컨텍스트). Ollama 기본값은 4096 이라 큰 이미지 + 긴 답이 넘칠 수 있다.
     # 늘리면 메모리를 조금 더 쓴다 (4B 모델 기준 8192 면 수백 MB 정도 더). 요약·교정 요청에는 적용하지 않는다
     AI_OCR_NUM_CTX: int = 8192
