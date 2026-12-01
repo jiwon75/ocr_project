@@ -238,6 +238,7 @@ TAG_PARA_TEXT = 67
 TAG_CTRL_HEADER = 71
 TAG_LIST_HEADER = 72
 TAG_TABLE = 77
+TAG_SHAPE_COMPONENT_OLE = 84
 TAG_SHAPE_PICTURE = 85
 
 # PARA_TEXT 안의 제어 문자 중, 뒤에 7글자(14바이트)짜리 추가 정보가 붙는 것들 (총 8글자 크기)
@@ -269,6 +270,9 @@ def parse_hwp(path) -> list[dict]:
             key=lambda n: int(re.sub(r"\D", "", n.split("/")[1]) or 0),
         )
         bin_items = _bin_items(ole, compressed)
+        # 한글 차트는 그림(BinData/*.png 등)이 아니라 OLE 개체(BinData/*.OLE)로 저장될 수 있다.
+        # 이 경우 현재 지원하는 그림 태그(85)로는 빠지므로, 문서 미리보기(PrvImage)를 OCR 블록으로 추가한다.
+        has_ole_object = False
         blocks: list[dict] = []
         for name in sections:
             data = ole.openstream(name).read()
@@ -278,12 +282,33 @@ def parse_hwp(path) -> list[dict]:
                     data = zlib.decompress(data, -15)
                 except zlib.error as e:
                     raise PipelineError("preprocess", "corrupted_file", user_message("corrupted_file")) from e
+            has_ole_object = has_ole_object or any(tag == TAG_SHAPE_COMPONENT_OLE for tag, _, _ in read_records(data))
             blocks.extend(parse_hwp_records(data, bin_items))
+        if has_ole_object and ole.exists("PrvImage"):
+            preview = ole.openstream("PrvImage").read()
+            ext = _image_extension(preview)
+            if ext:
+                blocks.append({"type": "image", "label": "hwp:ole_preview", "image_bytes": preview, "image_ext": ext})
         return blocks
 
 
 # 화면에 보여 주고 OCR 할 수 있는 그림 형식 (Pillow 로 열 수 있는 것). wmf/emf 같은 벡터 그림은 자리만 남긴다
 _IMAGE_EXTS = {"jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff"}
+
+
+def _image_extension(data: bytes) -> str | None:
+    """미리보기 바이트의 대표 이미지 형식을 확인한다."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"BM"):
+        return "bmp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "tif"
+    return None
 
 
 def _bin_items(ole, doc_compressed: bool) -> dict[int, tuple[bytes, str]]:
