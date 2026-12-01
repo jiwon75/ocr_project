@@ -295,7 +295,10 @@ def uncovered_text_blocks(engines, page_rgb: np.ndarray, blocks: list[dict], sou
     def covered(b, blk):
         return _mostly_inside(b, blk["bbox"]) if blk["type"] == "table" else _inside(b, blk["bbox"])
 
-    loose = [b for b in engines.detect_text(page_rgb) if not any(covered(b, blk) for blk in blocks)]
+    # 글 덩어리로 이미 나눈 사진 영역(split_from)은 다시 찾지 않는다. 거기서 일부러 뺀 썸네일·아이콘이 되살아나지 않게
+    split = [blk["split_from"] for blk in blocks if blk.get("split_from")]
+    loose = [b for b in _drop_blobs(engines.detect_text(page_rgb))
+             if not any(covered(b, blk) for blk in blocks) and not any(_inside(b, r) for r in split)]
     if page_rgb is not None:
         loose = _drop_icons(engines, page_rgb, loose)
     found = []
@@ -595,6 +598,162 @@ def split_composite_images(engines, page_rgb: np.ndarray, blocks: list[dict]) ->
     return out
 
 
+def _drop_blobs(boxes: list[list[float]]) -> list[list[float]]:
+    """
+    글자 줄이라기엔 너무 큰 상자(사진 속 물체를 글자로 잡은 것)를 뺀다: 줄 높이 가운데값의 5배보다 높고,
+    폭이 높이의 1.5배도 안 되는 상자. 글줄은 옆으로 길어서, 큰 제목("SALE")처럼 높아도 폭이 넓으면 남는다.
+    (실제 사례: 화면을 찍은 사진에서 왼쪽 꽃병 사진 전체가 높이 2152px 짜리 글자 상자 "4" 로 잡혀,
+     줄 높이가 90px 안팎인 다른 글줄을 모두 한 행으로 묶어 버렸다)
+    """
+    if len(boxes) < 5:
+        return boxes
+    limit = 5 * _median_height(boxes)
+    return [b for b in boxes if b[3] - b[1] <= limit or b[2] - b[0] >= 1.5 * (b[3] - b[1])]
+
+
+def _line_angle(poly) -> float | None:
+    """글줄 사각형의 기울기(도). 글자 한두 개짜리처럼 정사각형에 가까우면 방향을 알 수 없어 None."""
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+    edges = np.roll(pts, -1, axis=0) - pts
+    lengths = np.linalg.norm(edges, axis=1)
+    k = int(np.argmax(lengths))
+    if lengths[k] < 2 * max(float(np.min(lengths)), 1.0):
+        return None
+    dx, dy = edges[k]
+    return (float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90
+
+
+def _group_photo_lines(lines: list[tuple[list[float], list]], row_gap: float = 0.3,
+                       stack_gap: float = 0.35) -> list[list[list[float]]]:
+    """
+    사진 속 글줄((감싸는 상자, 사각형) 목록)을 글 덩어리로 묶는다. 돌려주는 값: 덩어리마다 감싸는 상자 목록.
+    두 줄씩 짝지어, 둘 중 긴 줄의 기울기만큼 돌린 좌표에서 본다. 사진은 원근 때문에 위·아래 줄의 기울기가 서로 달라서
+    (실제 사례: 위쪽 글줄 1°, 아래쪽 탭 줄 7°) 한 각도로 다 돌리면 아래쪽 기운 줄이 위 탭과 겹쳐 보였다.
+      - 같은 행: 세로로 절반 넘게 겹치고 가로 틈이 낮은 줄 높이의 row_gap 배보다 작으면
+      - 위아래: 가로로 겹치고 세로 틈이 줄 높이 가운데값의 stack_gap 배보다 작으면 (곡 제목 + 가수·조회수 줄)
+      - 짧은 조각 3개 이상이 띄어 놓인 행(탭·버튼 줄)은 위아래 줄과 묶지 않는다
+    묶음 상자를 키워 가며 묶지 않고 줄끼리만 비교한다. 묶음 상자로 비교하면 기운 줄 하나가 옆 묶음과 겹쳐 페이지 아래쪽이
+    통째로 한 덩어리가 됐다.
+    """
+    from app.pipeline.processors.common import _rotated_box, text_angle
+
+    n = len(lines)
+    angles = [_line_angle(q) for _, q in lines]
+    base = text_angle([q for _, q in lines])
+    med_h = _median_height([_rotated_box(q, a if a is not None else base) for (_, q), a in zip(lines, angles)])
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def short(i):
+        b = lines[i][0]
+        return b[2] - b[0] < 4 * (b[3] - b[1])
+
+    pairs = []
+    row_mates = [set() for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            (bi, qi), (bj, qj) = lines[i], lines[j]
+            cand = [(bi[2] - bi[0], angles[i]), (bj[2] - bj[0], angles[j])]
+            known = [c for c in cand if c[1] is not None]
+            angle = max(known)[1] if known else base
+            a, b = _rotated_box(qi, angle), _rotated_box(qj, angle)
+            hmin = min(a[3] - a[1], b[3] - b[1])
+            y_overlap = min(a[3], b[3]) - max(a[1], b[1])
+            x_gap = max(a[0], b[0]) - min(a[2], b[2])
+            if y_overlap > 0.5 * hmin and x_gap >= 0:
+                row_mates[i].add(j)
+                row_mates[j].add(i)
+            pairs.append((i, j, y_overlap > 0.5 * hmin and x_gap < row_gap * hmin, x_gap < 0 and -y_overlap < stack_gap * med_h))
+    # 짧은 조각 3개 이상이 한 행에 띄어 놓인 줄은 탭·버튼 줄이다. 위아래 글과 묶지 않는다
+    # (실제 사례: 탭 "전체 / 친숙한 곡 / 인기" 가 바로 위 안내 문구 "유사한 콘텐츠를 추가해…" 와 한 블록이 됐다)
+    # (행은 이웃끼리 이어서 본다: 원근 때문에 탭 줄이 계단처럼 내려가 첫 탭과 셋째 탭은 서로 겹치지 않는다)
+    chips: set[int] = set()
+    for i in range(n):
+        if not short(i) or i in chips:
+            continue
+        row, todo = {i}, [i]
+        while todo:
+            for k in row_mates[todo.pop()]:
+                if short(k) and k not in row:
+                    row.add(k)
+                    todo.append(k)
+        if len(row) >= 3:
+            chips |= row
+    for i, j, same_row, stacked in pairs:
+        if same_row or (stacked and i not in chips and j not in chips):
+            parent[find(i)] = find(j)
+    groups: dict[int, list[list[float]]] = {}
+    for i, (b, _) in enumerate(lines):
+        groups.setdefault(find(i), []).append(b)
+    return list(groups.values())
+
+
+def _drop_lone_pictures(engines, page_rgb: np.ndarray, groups: list[list[list[float]]]) -> list[list[list[float]]]:
+    """홀로 떨어진 짧은 조각 중 한글 없이 4글자 이하로 자신 없게(0.9 미만) 읽힌 것(썸네일·아이콘)을 뺀다."""
+    if not hasattr(engines, "recognize"):
+        return groups
+    h, w = page_rgb.shape[:2]
+    lone = [g for g in groups if len(g) == 1 and g[0][2] - g[0][0] < 3 * (g[0][3] - g[0][1])]
+    crops = [page_rgb[max(0, int(b[1])):min(h, int(round(b[3]))), max(0, int(b[0])):min(w, int(round(b[2])))] for [b] in lone]
+    lone = [g for g, c in zip(lone, crops) if c.size > 0]
+    recs = engines.recognize([c for c in crops if c.size > 0], "auto") if lone else []
+    pictures = set()
+    for g, r in zip(lone, recs):
+        text = re.sub(r"\s", "", r.get("text") or "")
+        conf = r.get("confidence")
+        if not text or (len(text) <= 4 and not _HANGUL_RE.search(text) and conf is not None and conf < 0.9):
+            pictures.add(id(g))
+    return [g for g in groups if id(g) not in pictures]
+
+
+def split_screen_photos(engines, page_rgb: np.ndarray, blocks: list[dict], min_area_ratio: float = 0.5,
+                        min_lines: int = 6) -> list[dict]:
+    """
+    페이지 대부분(min_area_ratio 이상)을 덮는 그림 블록 안에 글줄이 min_lines 줄 이상 있으면, 그 그림은 화면·인쇄물을 찍은
+    사진이다. 그림 블록을 빼고 글자 덩어리마다 text 블록을 만든다. 아이콘·사진 부분(글자가 없는 곳)은 블록이 되지 않는다.
+    (실제 사례: 음악 앱 화면을 비스듬히 찍은 사진이 그림 블록 하나로 잡혀 "재생 중인 트랙 출처 / 곡 제목 / 탭 이름" 이
+     그림 속 글자 한 덩어리로 섞여 나왔다)
+    묶는 방법은 _group_photo_lines: 탭·버튼("전체", "인기")처럼 띄어 놓인 글은 따로, 곡 제목 + 그 아래 가수·조회수 줄은 함께.
+    홀로 떨어진 짧은 조각이 한글 없이 4글자 이하로 자신 없게(0.9 미만) 읽히면 썸네일·아이콘으로 보고 뺀다
+    (실제 사례: 곡 썸네일이 "Einl", 셔플 아이콘이 "23" 으로 읽혀 블록이 될 뻔했다. "3:45" 같은 진짜 짧은 글은 또렷이 읽힌다).
+    bbox 는 묶인 글줄 상자를 감싼 것이라 추측이 아니다 ([규칙 3]).
+    """
+    h, w = page_rgb.shape[:2]
+    targets = [b for b in blocks if b["type"] == "image" and b.get("label") == "image"
+               and _area(b["bbox"]) >= min_area_ratio * w * h]
+    if not targets:
+        return blocks
+    if hasattr(engines, "detect_text_polys"):
+        polys = engines.detect_text_polys(page_rgb)
+    else:
+        polys = [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in engines.detect_text(page_rgb)]
+    lines = [([float(min(p[0] for p in q)), float(min(p[1] for p in q)), float(max(p[0] for p in q)), float(max(p[1] for p in q))], q)
+             for q in polys]
+    others = [b for b in blocks if b not in targets]
+    out = list(others)
+    for img in targets:
+        mine = [(b, q) for b, q in lines if _inside(b, img["bbox"]) and not any(_inside(b, o["bbox"]) for o in others)]
+        kept = _drop_icons(engines, page_rgb, _drop_blobs([b for b, _ in mine]))
+        mine = [(b, q) for b, q in mine if any(b is k for k in kept)]
+        if len(mine) < min_lines:
+            out.append(img)
+            continue
+        groups = _drop_lone_pictures(engines, page_rgb, _group_photo_lines(mine))
+        for members in groups:
+            box = [min(b[0] for b in members), min(b[1] for b in members), max(b[2] for b in members), max(b[3] for b in members)]
+            box = _trim_icons(engines, page_rgb, box)
+            if box is None:
+                continue
+            out.append({"type": "text", "label": "photo_text", "score": None, "bbox": [round(v, 1) for v in box],
+                        "source": img["source"], "split_from": img["bbox"]})
+    return out
+
+
 def absorb_diagram_text(blocks: list[dict]) -> list[dict]:
     """
     그림 블록 안에 글 블록이 들어 있으면(표는 없음) 그 그림은 설명 글이 붙은 도식이다. 글 블록을 그림 블록에 합친다.
@@ -659,6 +818,8 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
     # 그대로 두면 같은 글이 두 번 나온다 (실제 사례: 표 영역에 화면 오른쪽 위 배너까지 들어가 배너가 두 번 출력됐다)
     blocks = drop_duplicate_tables(blocks)
     blocks = split_composite_images(engines, page_rgb, blocks)
+    if not page_info.get("text_layer"):
+        blocks = split_screen_photos(engines, page_rgb, blocks)
     blocks = absorb_diagram_text(blocks)
     tables = [b for b in blocks if b["type"] == "table"]
     blocks = [b for b in blocks if b["type"] == "table" or not any(_mostly_inside(b["bbox"], t["bbox"], 0.8) for t in tables)]
