@@ -287,6 +287,37 @@ def test_chart_to_table_from_bar_labels():
     assert rows == {0: ["구분", "1번", "2번"], 1: ["25만원", "18", "12"], 2: ["50만원", "9", "4.5"]}
 
 
+def test_chart_to_table_stacked_bars_bottom_to_top():
+    """
+    실제 사례(테스트 누적 막대 "연령대별 여가 활동 비율"): 한 항목 값이 같은 세로줄에 쌓였는데 왼→오른쪽 순서로 넣어
+    30대가 실제(아래부터 28·32·40)와 다른 28·40·32 로 들어갔다. 쌓인 값은 아래→위 순서로, 열 이름은 "아래에서 몇 번째".
+    나란한 값과 쌓인 값이 섞이면 순서를 정할 수 없어 표를 만들지 않는다 ([규칙 3]).
+    """
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    def L(t, x, y):
+        return {"text": t, "confidence": 0.99, "box": [x, y, x + 30, y + 20]}
+
+    stacked = sort_lines([
+        L("35", 101, 50), L("30", 99, 120), L("35", 100, 190),  # 20대: 위→아래로 35·30·35 (아래가 35)
+        L("40", 300, 40), L("32", 302, 110), L("28", 298, 180),  # 30대: 위 40, 가운데 32, 아래 28
+        L("20대", 100, 240), L("30대", 300, 240),
+    ])
+    rows = {}
+    for c in chart_to_table(stacked, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "아래에서 1번째", "아래에서 2번째", "아래에서 3번째"],
+                    1: ["20대", "35", "30", "35"], 2: ["30대", "28", "32", "40"]}
+
+    mixed = sort_lines([
+        L("10", 100, 50), L("20", 100, 120),  # 20대: 쌓임
+        L("30", 280, 120), L("40", 330, 120),  # 30대: 나란함
+        L("20대", 100, 240), L("30대", 300, 240),
+    ])
+    assert chart_to_table(mixed, 0.8) is None
+
+
 def test_strip_sparse_edge_rows_moves_title_and_unit_out():
     from app.pipeline.processors.table import _strip_sparse_edge_rows
 
@@ -573,3 +604,181 @@ def test_image_text_reads_column_by_column():
              line("그림 제목", 100, 20, 300, 40), line("전체", 320, 20, 500, 40)]
     assert join_lines(_sort_image_reading_order(lines)).split("\n") == [
         "그림 제목 전체", "왼쪽 1", "왼쪽 2", "왼쪽 3", "오른쪽 1", "오른쪽 2", "오른쪽 3"]
+
+
+def test_hwp_picture_chart_needs_most_text_in_table():
+    """
+    HWP 그림은 그래프인지 몰라서 표 변환을 일단 시도한다. 표에 그림 글자 대부분이 쓰이고 항목이 3개 이상일 때만 그래프로 본다.
+    실제 사례: 보도자료 인포그래픽(줄 81개)의 카드 번호 "3" 두 개를 막대 값으로 보고 2줄짜리 표를 만들었다.
+    """
+    from app.pipeline.processors.image import _hwp_chart
+
+    def table(n_items):
+        return {"n_rows": n_items + 1, "n_cols": 2, "cells": []}
+
+    lines = [{"text": str(i), "box": [0, 0, 1, 1]} for i in range(15)]
+    assert _hwp_chart(table(6), lines) is not None  # 막대 6개: 12/15 줄이 표에 쓰임
+    assert _hwp_chart(table(2), lines) is None  # 항목 2개
+    assert _hwp_chart(table(3), lines * 6) is None  # 6/90 줄만 표에 쓰임 (인포그래픽)
+    assert _hwp_chart(None, lines) is None
+
+
+def test_chart_to_table_names_series_by_legend_color():
+    """
+    그래프 하나짜리 그림도 범례 이름을 색으로 찾는다: 누적 막대 칸 색 ↔ 범례 네모 색.
+    실제 사례(테스트 누적 막대): 열 이름이 "아래에서 1번째…" 로만 나왔다 → 문화예술 / 운동 / 휴식.
+    범례 네모가 없으면 짐작하지 않고 "아래에서 몇 번째" 로 둔다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    colors = [(31, 119, 180), (255, 127, 14), (44, 160, 44)]
+    img = np.full((300, 400, 3), 255, np.uint8)
+    lines = []
+    for col, (x, vals) in enumerate([(80, ["35", "30", "35"]), (230, ["28", "32", "40"])]):
+        for k, v in enumerate(vals):  # 아래 칸부터 쌓기
+            y0 = 230 - (k + 1) * 50
+            img[y0:y0 + 50, x - 30:x + 30] = colors[k]
+            lines.append({"text": v, "confidence": 0.99, "box": [x - 10, y0 + 15, x + 10, y0 + 35]})
+        lines.append({"text": ["20대", "30대"][col], "confidence": 0.99, "box": [x - 15, 240, x + 15, 260]})
+    legend = [{"text": n, "confidence": 0.99, "box": [x + 20, 20, x + 70, 40]} for x, n in [(60, "문화예술"), (160, "운동"), (260, "휴식")]]
+
+    def table_names(with_swatches):
+        im = img.copy()
+        if with_swatches:
+            for (x, _), c in zip([(60, 0), (160, 0), (260, 0)], colors):
+                im[22:38, x:x + 16] = c
+        t = chart_to_table(sort_lines(lines + legend), 0.8, im)
+        rows = {}
+        for c in t["cells"]:
+            rows.setdefault(c["row"], []).append(c["text"])
+        return rows
+
+    rows = table_names(True)
+    assert rows[0] == ["구분", "문화예술", "운동", "휴식"] and rows[2] == ["30대", "28", "32", "40"]
+    assert table_names(False)[0] == ["구분", "아래에서 1번째", "아래에서 2번째", "아래에서 3번째"]
+
+
+def test_chart_to_table_stacked_refuses_unread_layer():
+    """
+    실제 사례(빗금 누적 막대): 흰 바탕 빗금 층의 흰 숫자를 OCR 이 못 읽어 값이 두 층만 남았고, 맨 위 층 값이
+    "아래에서 2번째" 로 들어갔다. 그림 속 층(색 칸·무늬)이 읽은 값보다 많으면 층 순서를 단정할 수 없어 표를 만들지 않는다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    img = np.full((300, 400, 3), 255, np.uint8)
+    lines = []
+    for col, x in enumerate((80, 230)):
+        img[180:230, x - 30:x + 30] = (31, 119, 180)  # 아래 층 (값 읽힘)
+        img[130:180:2, x - 30:x + 30] = (90, 90, 90)  # 가운데 빗금 층 (값 못 읽음)
+        img[80:130, x - 30:x + 30] = (44, 160, 44)  # 위 층 (값 읽힘)
+        lines += [{"text": "35", "confidence": 0.99, "box": [x - 10, 195, x + 10, 215]},
+                  {"text": "40", "confidence": 0.99, "box": [x - 10, 95, x + 10, 115]},
+                  {"text": ["20대", "30대"][col], "confidence": 0.99, "box": [x - 15, 240, x + 15, 260]}]
+    assert chart_to_table(sort_lines(lines), 0.8, img) is None
+    assert chart_to_table(sort_lines(lines), 0.8) is not None  # 그림이 없으면 확인할 수 없어 예전처럼 표를 만든다
+
+
+def test_chart_to_table_splits_numbers_read_as_one_line():
+    """
+    실제 사례(묶은 막대 "연도별 학교급 학생 수"): 같은 높이의 막대 값이 "135 129 132 126" 처럼 한 줄로,
+    연도가 "2021 2022" 처럼 한 줄로 읽혀 표를 못 만들었다 (띄어쓰기를 지우고 숫자 하나로 보았다).
+    숫자 여러 개인 줄은 하나씩 나누고, 맨 아래 줄의 연도는 항목 이름으로 쓴다.
+    """
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    def L(t, x0, y, x1):
+        return {"text": t, "confidence": 0.99, "box": [x0, y, x1, y + 20]}
+
+    lines = sort_lines([
+        L("267", 85, 40, 115), L("266", 285, 40, 315),
+        L("135 129", 120, 150, 200), L("132 126", 320, 150, 400),  # 중학교·고등학교 값이 한 줄로
+        L("2021 2022", 110, 260, 340),  # 연도도 한 줄로
+    ])
+    rows = {}
+    for c in chart_to_table(lines, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "계열1", "계열2", "계열3"], 1: ["2021", "267", "135", "129"], 2: ["2022", "266", "132", "126"]}
+
+
+def _rows_of(table):
+    rows = {}
+    for c in table["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    return rows
+
+
+def test_hbar_to_table_horizontal_bars():
+    """
+    실제 사례(테스트 가로 막대 "분야별 정부 지원 사업 만족도"): 이름·값을 바르게 읽었는데 세로 막대 규칙만 있어 표를 못 만들었다.
+    왼쪽 이름(오른쪽 끝이 나란함) + 같은 높이 오른쪽 숫자 + 그 사이 막대 → | 구분 | 값 |. 막대가 없으면(글 상자) 표를 만들지 않는다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import hbar_to_table
+
+    img = np.full((300, 500, 3), 255, np.uint8)
+    lines = []
+    for i, (name, v, length) in enumerate([("청년 일자리", "4.2", 250), ("디지털교육", "3.9", 230), ("문화바우처", "4.5", 270)]):
+        y = 40 + i * 60
+        img[y:y + 24, 130:130 + length] = (44, 160, 44)
+        lines += [{"text": name, "confidence": 0.99, "box": [20, y, 120, y + 24]},
+                  {"text": v, "confidence": 0.99, "box": [140 + length, y, 170 + length, y + 24]}]
+    assert _rows_of(hbar_to_table(sort_lines(lines), 0.8, img)) == {
+        0: ["구분", "값"], 1: ["청년 일자리", "4.2"], 2: ["디지털교육", "3.9"], 3: ["문화바우처", "4.5"]}
+    assert hbar_to_table(sort_lines(lines), 0.8, np.full((300, 500, 3), 255, np.uint8)) is None  # 막대 없음
+
+
+def test_line_to_table_series_by_line_color():
+    """
+    실제 사례(테스트 "분기별 수출·수입 추이"): 분기마다 값이 위아래 2개인데 선이 교차해 위·아래로는 계열을 알 수 없었다.
+    값 둘레의 선 색을 범례(낱말 앞 색 선분) 색과 짝짓는다. 못 읽은 값은 실패 칸으로 둔다 ([규칙 2]).
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import line_to_table
+
+    blue, orange = (31, 119, 180), (255, 127, 14)
+    img = np.full((320, 600, 3), 255, np.uint8)
+    img[24:28, 100:130] = blue
+    img[24:28, 300:330] = orange  # 범례 선분
+    lines = [{"text": "수출", "confidence": 0.99, "box": [135, 15, 185, 38]},
+             {"text": "수입", "confidence": 0.99, "box": [335, 15, 385, 38]}]
+    points = {0: [("1,520", blue, 120), ("1,480", orange, 200)],  # 1분기: 수출이 위
+              1: [("1,600", orange, 110), ("1,580", blue, 190)],  # 2분기: 교차해서 수입이 위
+              2: [("1,720", blue, 120)]}  # 3분기: 수입 값은 못 읽음
+    for i, pts in points.items():
+        x = 120 + i * 180
+        for text, color, y in pts:
+            img[y + 24:y + 32, x - 4:x + 4] = color  # 값 바로 아래 점
+            lines.append({"text": text, "confidence": 0.99, "box": [x - 25, y, x + 25, y + 22]})
+        lines.append({"text": f"{i + 1}분기", "confidence": 0.99, "box": [x - 25, 280, x + 25, 300]})
+    rows = _rows_of(line_to_table(sort_lines(lines), 0.8, img))
+    assert rows == {0: ["구분", "수출", "수입"], 1: ["1분기", "1,520", "1,480"],
+                    2: ["2분기", "1,580", "1,600"], 3: ["3분기", "1,720", None]}
+
+
+def test_pie_legend_to_table_name_value_labels():
+    """
+    실제 사례(테스트 원그래프 "출퇴근 교통수단 비율"): 조각 위 숫자는 못 읽었지만 범례 "지하철38.5%" 처럼 이름·비율이 붙어 있었다.
+    이름+비율 줄이 3개 이상이고 합이 100(±1.5)이면 | 항목 | 비율 | 표. 하나라도 잘못 읽혀 합이 안 맞으면 표를 만들지 않는다.
+    """
+    from app.pipeline.processors.image import pie_legend_to_table
+
+    def L(t, y):
+        return {"text": t, "confidence": 0.99, "box": [600, y, 760, y + 25], "row": y}
+
+    lines = [L("지하철38.5%", 150), L("버스27.1%", 190), L("자가용22.4%", 230), L("자전거6.8%", 270), L("도보5.2%", 310),
+             {"text": "27.1", "confidence": 0.99, "box": [280, 370, 350, 400], "row": 370}]  # 조각 위 숫자는 쓰지 않는다
+    assert _rows_of(pie_legend_to_table(lines, 0.8)) == {
+        0: ["항목", "비율"], 1: ["지하철", "38.5"], 2: ["버스", "27.1"], 3: ["자가용", "22.4"], 4: ["자전거", "6.8"], 5: ["도보", "5.2"]}
+    lines[4] = L("도보5.%", 310)  # OCR 이 숫자 하나를 빠뜨림 → 합 94.8
+    assert pie_legend_to_table(lines, 0.8) is None

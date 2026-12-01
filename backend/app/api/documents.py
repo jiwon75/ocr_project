@@ -319,7 +319,9 @@ def _block_view(request: Request, doc_id: str, storage: DocStorage, block: dict,
     # HWP/HWPX 는 페이지 이미지 대신 파싱한 원문을 보관한다. 왼쪽 원문 미리보기에서 사용한다.
     original = read_json(storage.block_source(block["block_id"])) if block.get("source") == "hwp" else None
     # 기존에 저장된 한글 그림 OCR 결과도 새 정렬 규칙을 화면에 적용한다 (재 OCR 불필요).
-    if block.get("source") == "hwp" and block.get("type") == "image" and result and result.get("lines"):
+    # 그래프로 알아본 그림(chart_table)은 값·눈금이 한 줄에 나란히 읽히도록 다시 정렬하지 않는다
+    if (block.get("source") == "hwp" and block.get("type") == "image" and result and result.get("lines")
+            and not result.get("chart_table")):
         lines = _sort_image_reading_order(result["lines"])
         if lines is not result["lines"]:
             result = {**result, "lines": lines, "ocr_text": join_lines(lines)}
