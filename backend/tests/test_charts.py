@@ -187,3 +187,49 @@ def test_layout_rereads_text_group_that_is_a_pie():
     second = next(p for p in pies if p["bbox"][1] >= 290)
     assert sorted(_named_rows(second["chart_table"])) == sorted([["의견 없음", "2.4"], ["적절", "11.9"], ["보통", "16.7"],
                                                                  ["매우 부적절", "47.6"], ["부적절", "21.4"]])
+
+
+# ---------------- 색으로 범례 찾기 ----------------
+
+_COLORS = [(20, 90, 160), (40, 170, 210), (40, 40, 40)]
+
+
+def _color_bars(legend_text, swatch_order=(0, 1, 2), swatches=True):
+    """막대 묶음 2개(값 3개씩, 계열마다 색이 다름) + 색 네모 범례 한 줄. 범례 글자는 OCR 이 한 덩어리로 붙여 읽은 것."""
+    img = np.full((280, 400, 3), 230, np.uint8)
+    lines = []
+    for g, (name, values) in enumerate({"지상파": [30, 50, 20], "KBS": [25, 45, 35]}.items()):
+        x = 20 + g * 150
+        for i, v in enumerate(values):
+            bx, top = x + i * 30, 200 - v * 3
+            img[top:200, bx:bx + 18] = _COLORS[i]
+            lines.append(_line(f"{v}.0", [bx - 4, top - 18, bx + 22, top - 2]))
+        lines.append(_line(name, [x + 25, 205, x + 70, 222]))
+    if swatches:
+        for k, series in enumerate(swatch_order):  # 범례 네모: 글자 높이만 한 색 네모가 이름 앞에 하나씩
+            img[243:253, 22 + k * 80:32 + k * 80] = _COLORS[series]
+    lines.append(_line(legend_text, [36, 240, 260, 256]))
+    return lines, img
+
+
+def _bar_names(parts):
+    return [_rows(p["table"])[0][1:] for p in parts if p["kind"] == "bar"]
+
+
+def test_glued_legend_found_by_color():
+    """실제 사례: 범례가 "매우낮다낮다보통이다" 한 덩어리로 읽혀 계열1·2·3 으로 나왔다.
+    막대 색과 같은 색 네모가 늘어선 줄이라 범례로 보고, 이름을 나눠 붙인다. 띄어쓰기는 설문 척도 이름으로 바로잡는다."""
+    lines, img = _color_bars("매우낮다낮다보통이다")
+    assert _bar_names(parse_infographic(lines, img, 0.5)) == [["매우 낮다", "낮다", "보통이다"]] * 2
+
+
+def test_legend_order_differs_from_bars():
+    """범례 순서가 막대 순서와 달라도 색으로 짝짓는다 (네모를 모두 찾았을 때만)."""
+    lines, img = _color_bars("보통이다매우낮다낮다", swatch_order=(2, 0, 1))
+    assert _bar_names(parse_infographic(lines, img, 0.5)) == [["매우 낮다", "낮다", "보통이다"]] * 2
+
+
+def test_no_color_swatches_keeps_generic_names():
+    """[규칙 3] 색 네모가 없으면 어느 줄이 범례인지 모르므로 이름을 짐작하지 않는다."""
+    lines, img = _color_bars("매우낮다낮다보통이다", swatches=False)
+    assert _bar_names(parse_infographic(lines, img, 0.5)) == [["계열1", "계열2", "계열3"]] * 2
