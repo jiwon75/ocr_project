@@ -287,6 +287,37 @@ def test_chart_to_table_from_bar_labels():
     assert rows == {0: ["구분", "1번", "2번"], 1: ["25만원", "18", "12"], 2: ["50만원", "9", "4.5"]}
 
 
+def test_chart_to_table_stacked_bars_bottom_to_top():
+    """
+    실제 사례(테스트 누적 막대 "연령대별 여가 활동 비율"): 한 항목 값이 같은 세로줄에 쌓였는데 왼→오른쪽 순서로 넣어
+    30대가 실제(아래부터 28·32·40)와 다른 28·40·32 로 들어갔다. 쌓인 값은 아래→위 순서로, 열 이름은 "아래에서 몇 번째".
+    나란한 값과 쌓인 값이 섞이면 순서를 정할 수 없어 표를 만들지 않는다 ([규칙 3]).
+    """
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    def L(t, x, y):
+        return {"text": t, "confidence": 0.99, "box": [x, y, x + 30, y + 20]}
+
+    stacked = sort_lines([
+        L("35", 101, 50), L("30", 99, 120), L("35", 100, 190),  # 20대: 위→아래로 35·30·35 (아래가 35)
+        L("40", 300, 40), L("32", 302, 110), L("28", 298, 180),  # 30대: 위 40, 가운데 32, 아래 28
+        L("20대", 100, 240), L("30대", 300, 240),
+    ])
+    rows = {}
+    for c in chart_to_table(stacked, 0.8)["cells"]:
+        rows.setdefault(c["row"], []).append(c["text"])
+    assert rows == {0: ["구분", "아래에서 1번째", "아래에서 2번째", "아래에서 3번째"],
+                    1: ["20대", "35", "30", "35"], 2: ["30대", "28", "32", "40"]}
+
+    mixed = sort_lines([
+        L("10", 100, 50), L("20", 100, 120),  # 20대: 쌓임
+        L("30", 280, 120), L("40", 330, 120),  # 30대: 나란함
+        L("20대", 100, 240), L("30대", 300, 240),
+    ])
+    assert chart_to_table(mixed, 0.8) is None
+
+
 def test_strip_sparse_edge_rows_moves_title_and_unit_out():
     from app.pipeline.processors.table import _strip_sparse_edge_rows
 
@@ -590,3 +621,64 @@ def test_hwp_picture_chart_needs_most_text_in_table():
     assert _hwp_chart(table(2), lines) is None  # 항목 2개
     assert _hwp_chart(table(3), lines * 6) is None  # 6/90 줄만 표에 쓰임 (인포그래픽)
     assert _hwp_chart(None, lines) is None
+
+
+def test_chart_to_table_names_series_by_legend_color():
+    """
+    그래프 하나짜리 그림도 범례 이름을 색으로 찾는다: 누적 막대 칸 색 ↔ 범례 네모 색.
+    실제 사례(테스트 누적 막대): 열 이름이 "아래에서 1번째…" 로만 나왔다 → 문화예술 / 운동 / 휴식.
+    범례 네모가 없으면 짐작하지 않고 "아래에서 몇 번째" 로 둔다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    colors = [(31, 119, 180), (255, 127, 14), (44, 160, 44)]
+    img = np.full((300, 400, 3), 255, np.uint8)
+    lines = []
+    for col, (x, vals) in enumerate([(80, ["35", "30", "35"]), (230, ["28", "32", "40"])]):
+        for k, v in enumerate(vals):  # 아래 칸부터 쌓기
+            y0 = 230 - (k + 1) * 50
+            img[y0:y0 + 50, x - 30:x + 30] = colors[k]
+            lines.append({"text": v, "confidence": 0.99, "box": [x - 10, y0 + 15, x + 10, y0 + 35]})
+        lines.append({"text": ["20대", "30대"][col], "confidence": 0.99, "box": [x - 15, 240, x + 15, 260]})
+    legend = [{"text": n, "confidence": 0.99, "box": [x + 20, 20, x + 70, 40]} for x, n in [(60, "문화예술"), (160, "운동"), (260, "휴식")]]
+
+    def table_names(with_swatches):
+        im = img.copy()
+        if with_swatches:
+            for (x, _), c in zip([(60, 0), (160, 0), (260, 0)], colors):
+                im[22:38, x:x + 16] = c
+        t = chart_to_table(sort_lines(lines + legend), 0.8, im)
+        rows = {}
+        for c in t["cells"]:
+            rows.setdefault(c["row"], []).append(c["text"])
+        return rows
+
+    rows = table_names(True)
+    assert rows[0] == ["구분", "문화예술", "운동", "휴식"] and rows[2] == ["30대", "28", "32", "40"]
+    assert table_names(False)[0] == ["구분", "아래에서 1번째", "아래에서 2번째", "아래에서 3번째"]
+
+
+def test_chart_to_table_stacked_refuses_unread_layer():
+    """
+    실제 사례(빗금 누적 막대): 흰 바탕 빗금 층의 흰 숫자를 OCR 이 못 읽어 값이 두 층만 남았고, 맨 위 층 값이
+    "아래에서 2번째" 로 들어갔다. 그림 속 층(색 칸·무늬)이 읽은 값보다 많으면 층 순서를 단정할 수 없어 표를 만들지 않는다.
+    """
+    import numpy as np
+
+    from app.pipeline.processors.common import sort_lines
+    from app.pipeline.processors.image import chart_to_table
+
+    img = np.full((300, 400, 3), 255, np.uint8)
+    lines = []
+    for col, x in enumerate((80, 230)):
+        img[180:230, x - 30:x + 30] = (31, 119, 180)  # 아래 층 (값 읽힘)
+        img[130:180:2, x - 30:x + 30] = (90, 90, 90)  # 가운데 빗금 층 (값 못 읽음)
+        img[80:130, x - 30:x + 30] = (44, 160, 44)  # 위 층 (값 읽힘)
+        lines += [{"text": "35", "confidence": 0.99, "box": [x - 10, 195, x + 10, 215]},
+                  {"text": "40", "confidence": 0.99, "box": [x - 10, 95, x + 10, 115]},
+                  {"text": ["20대", "30대"][col], "confidence": 0.99, "box": [x - 15, 240, x + 15, 260]}]
+    assert chart_to_table(sort_lines(lines), 0.8, img) is None
+    assert chart_to_table(sort_lines(lines), 0.8) is not None  # 그림이 없으면 확인할 수 없어 예전처럼 표를 만든다

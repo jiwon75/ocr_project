@@ -136,6 +136,11 @@ def render_block(block: dict, result: dict | None, fmt: str) -> str:
             # 원그래프 질문 같은 그래프 제목은 표 위에 쓴다 (charts.py)
             before = [_piece_text(block_id, p, "제목") for p in chart.get("head_text") or []]
             return "\n\n".join(s for s in [marker] + before + [body] if s)
+        # HWP/HWPX 는 그림 블록의 OCR 결과를 별도로 보관한다. 기존에는 미리보기에서만
+        # 보이고 최종 txt/md 및 검색 청크에서는 이미지 자리표시자만 남아 그래프 안 글자가 빠졌다.
+        ocr_text = str((result or {}).get("ocr_text") or "").strip()
+        if block.get("source") == "hwp" and ocr_text:
+            return "\n\n".join([marker, ocr_text])
         return marker
 
     # [규칙 2] 처리 결과가 없거나(pending) 실패면 내용을 채우지 않고 실패 표시만 한다

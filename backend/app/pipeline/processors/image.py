@@ -41,7 +41,7 @@ def _cy(line: dict) -> float:
     return (line["box"][1] + line["box"][3]) / 2
 
 
-def chart_to_table(lines: list[dict], threshold: float) -> dict | None:
+def chart_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = None) -> dict | None:
     """
     막대 차트의 글자(막대 위 값, 아래 항목 이름, 범례)를 표로 정리한다. 모양이 안 맞으면 None (그림 속 글자만 남는다).
       예) 항목 25만원/50만원…, 범례 1번/2번/3번, 막대 위 값 23/17/12… →
@@ -51,6 +51,8 @@ def chart_to_table(lines: list[dict], threshold: float) -> dict | None:
       2) 왼쪽 세로축 눈금(첫 항목보다 왼쪽에 있는 숫자)은 뺀다
       3) 남은 숫자(막대 위 값)를 가로로 가장 가까운 항목에 넣고, 항목 안에서는 왼쪽부터 범례 순서로 본다
     [규칙 3] 값의 위치를 짐작해 채우지 않는다: 항목마다 값 개수가 다르면 표를 만들지 않는다.
+    img(그림 픽셀)를 주면 계열 이름을 색으로 찾는다: 값마다 막대(누적 막대는 칸) 색을 재서 같은 색 네모가 있는
+    범례 줄의 이름을 붙인다 (_legend_by_color_single). 못 맞추면 "계열N" / "아래에서 N번째" 로 둔다.
     """
     # 신뢰도 기준 미달 숫자는 뺀다 (실제 사례: 막대 위 마우스 포인터의 빨간 점이 "0"(0.52)으로 읽혀 값 개수가 어긋났다)
     nums = [l for l in lines if _is_number(l["text"]) and (l.get("confidence") is None or l["confidence"] >= threshold)]
@@ -81,11 +83,31 @@ def chart_to_table(lines: list[dict], threshold: float) -> dict | None:
         return None
     n_series = counts.pop()
 
+    # 한 항목 안의 값들이 옆으로 나란한지(묶은 막대) 위아래로 쌓였는지(누적 막대) 본다.
+    # 실제 사례(테스트 누적 막대 "연령대별 여가 활동 비율"): 값이 같은 세로줄에 쌓였는데 왼→오른쪽 순서로 넣어
+    # 30대가 실제(아래부터 28·32·40) 와 다른 28·40·32 로 들어갔다 (가로 위치가 거의 같아 순서가 사실상 무작위).
+    layouts = {_value_layout(per_cat[i]) for i in range(len(cats))} - {"single"}
+    if len(layouts) > 1 or "mixed" in layouts:
+        return None  # [규칙 3] 나란한 값과 쌓인 값이 섞이면 순서를 정할 수 없다
+    stacked = layouts == {"stacked"}
+    if stacked and img is not None and not _stack_layers_match(img, lines, cats, per_cat):
+        return None  # 그림 속 층 수와 읽은 값 수가 다르면(못 읽은 층이 있으면) 층 순서를 단정할 수 없다
+
     names = [t for l in legend for t in l["text"].split()]
     if len(names) != n_series and len(legend) == 1:
         # 범례가 한 줄로 붙어 읽힌 경우("1번2번3번"): 숫자로 시작하는 곳에서 나눠 본다
         names = [t for t in re.split(r"(?<=[^\d\s.])(?=\d)", legend[0]["text"].replace(" ", "")) if t]
-    if len(names) != n_series:
+    order = (lambda v: -_cy(v)) if stacked else _cx  # 묶은 막대는 왼→오른쪽, 누적 막대는 아래→위(쌓인 순서)
+    by_color = None
+    if img is not None and n_series > 1 and (stacked or len(names) != n_series):
+        by_color = _legend_by_color_single(img, lines, cats, [sorted(per_cat[i], key=order) for i in range(len(cats))],
+                                           n_series, stacked)
+    if by_color:
+        names = by_color
+    elif stacked:
+        # 색으로 못 맞추면, 쌓인 층과 범례 이름의 짝은 그래프마다 방향이 달라 짐작이 된다 → "아래에서 몇 번째"
+        names = [f"아래에서 {i + 1}번째" for i in range(n_series)]
+    elif len(names) != n_series:
         names = ["값"] if n_series == 1 else [f"계열{i + 1}" for i in range(n_series)]
 
     def cell(row, col, text, conf=None):
@@ -99,9 +121,163 @@ def chart_to_table(lines: list[dict], threshold: float) -> dict | None:
     cells = [cell(0, 0, "구분")] + [cell(0, i + 1, n) for i, n in enumerate(names)]
     for r, cat in enumerate(cats, start=1):
         cells.append(cell(r, 0, cat["text"], cat.get("confidence")))
-        for s, v in enumerate(sorted(per_cat[r - 1], key=_cx), start=1):
+        for s, v in enumerate(sorted(per_cat[r - 1], key=order), start=1):
             cells.append(cell(r, s, v["text"], v.get("confidence")))
     return {"n_rows": len(cats) + 1, "n_cols": n_series + 1, "cells": cells}
+
+
+def _stack_layers_match(img: np.ndarray, lines: list[dict], cats: list[dict], per_cat: dict) -> bool:
+    """
+    누적 막대마다 그림 속 색 칸(층) 수가 읽은 값 수와 같고, 층 사이에 빈 층이 없는지.
+    실제 사례(빗금 누적 막대): 흰 바탕 빗금 층 위의 흰 숫자를 OCR 이 못 읽어 값이 두 층만 남았고,
+    맨 위 층 값이 "아래에서 2번째" 로 들어갔다. 막대를 아래→위로 훑어 보면 두 색 칸 사이에 배경색 층이 끼어 있다.
+    숫자 양옆(글자를 피해) 픽셀로 줄마다 색을 재고, 줄 두께 절반보다 얇은 줄(테두리·빗금 선)은 무시한다.
+    """
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines)
+    lh = heights[len(heights) // 2]
+    border = np.concatenate([img[0, :, :3], img[-1, :, :3], img[:, 0, :3], img[:, -1, :3]]).astype(int)
+    bg = np.median(border, axis=0)
+    for i, cat in enumerate(cats):
+        vs = per_cat.get(i, [])
+        w = min(v["box"][2] - v["box"][0] for v in vs)
+        left = min(v["box"][0] for v in vs)
+        right = max(v["box"][2] for v in vs)
+        xs = [int(left - 0.4 * w), int(left) - 2, int(right) + 2, int(right + 0.4 * w)]
+        top = int(min(v["box"][1] for v in vs) - lh)
+        bottom = int(cat["box"][1]) - 2
+        if top < 0 or bottom <= top:
+            return False
+        strip = np.concatenate([img[top:bottom, max(0, xs[0]):max(0, xs[1]), :3],
+                                img[top:bottom, xs[2]:xs[3], :3]], axis=1).astype(int)
+        if strip.shape[1] == 0:
+            return False
+        rows = np.median(strip, axis=1)  # 줄마다 색 (아래로 갈수록 index 증가)
+
+        def same(a, b):  # 둘 다 배경이거나, 둘 다 색이고 차이가 작으면 같은 층 (비슷한 파랑 층 차이 ≈ 25 라 15 로 나눈다)
+            return (a is None and b is None) or (a is not None and b is not None and np.abs(a - b).max() <= 15)
+
+        runs: list[list] = []  # [색 또는 None(배경), 길이]
+        for c in rows[::-1]:  # 아래 → 위
+            key = None if np.abs(c - bg).max() <= 20 else c
+            if runs and same(key, runs[-1][0]):
+                runs[-1][1] += 1
+            else:
+                runs.append([key, 1])
+        # 얇은 줄(줄 두께 절반 미만)이 이어진 곳: 짧으면 테두리라 빼고, 길면 빗금·무늬 층("?")으로 본다.
+        # 실제 사례(빗금 층): 회색·흰 줄이 한 줄씩 번갈아 나와 모두 얇은 줄이라, 빼 버리면 그 층이 통째로 사라졌다
+        merged: list[list] = []
+        thin = 0
+        for r in runs + [[None, 10 ** 6]]:
+            if r[1] < 0.5 * lh:
+                thin += r[1]
+                continue
+            if thin >= 0.5 * lh:
+                merged.append(["?", thin])
+            thin = 0
+            if merged and not isinstance(merged[-1][0], str) and not isinstance(r[0], str) and same(r[0], merged[-1][0]):
+                merged[-1][1] += r[1]
+            else:
+                merged.append(r)
+        merged.pop()  # 끝 표시
+        while merged and merged[-1][0] is None:  # 막대 위쪽 배경
+            merged.pop()
+        while merged and merged[0][0] is None:  # 축 아래쪽 여백
+            merged.pop(0)
+        layers = [r for r in merged if r[0] is not None and not isinstance(r[0], str)]
+        if any(r[0] is None or isinstance(r[0], str) for r in merged) or len(layers) != len(vs):
+            return False
+    return True
+
+
+def _segment_color(img: np.ndarray, bg, num: dict, lh: float):
+    """누적 막대 칸 안에 적힌 숫자 둘레의 칸 색. 숫자 상자 양옆을 조금 넓혀 재고, 흰 글자·배경 픽셀은 뺀다."""
+    x0, y0, x1, y1 = num["box"]
+    w = x1 - x0
+    region = img[max(0, int(y0)):int(y1), max(0, int(x0 - 0.6 * w)):int(x1 + 0.6 * w), :3].reshape(-1, 3).astype(int)
+    keep = (np.abs(region - bg).max(axis=1) > 15) & (region.min(axis=1) < 225)
+    px = region[keep]
+    return np.median(px, axis=0) if len(px) >= 6 else None
+
+
+def _legend_by_color_single(img: np.ndarray, lines: list[dict], cats: list[dict], ordered: list[list[dict]],
+                            n_series: int, stacked: bool) -> list[str] | None:
+    """
+    그래프 하나짜리 그림에서 계열 이름을 색으로 찾는다 (charts.py 의 설문 인포그래픽 색 규칙을 단일 그래프에 쓴 것).
+      1) 계열마다 색: 묶은 막대는 숫자 아래 막대 색, 누적 막대는 숫자 둘레 칸 색. 항목마다 잰 색의 가운데 값
+      2) 범례 줄: 계열 색 네모가 계열마다 정확히 하나씩 있는 글자 줄
+      3) 네모마다 바로 오른쪽(다음 네모 전까지)의 글자를 이름으로
+    하나라도 못 맞추면 None ([규칙 3]: 이름을 짐작하지 않는다).
+    """
+    from app.pipeline.charts import _bar_color, _swatches
+
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines)
+    lh = heights[len(heights) // 2]
+    border = np.concatenate([img[0, :, :3], img[-1, :, :3], img[:, 0, :3], img[:, -1, :3]]).astype(int)
+    bg = np.median(border, axis=0)
+    colors = []
+    for s in range(n_series):
+        cs = []
+        for cat, vs in zip(cats, ordered):
+            c = _segment_color(img, bg, vs[s], lh) if stacked else _bar_color(img, bg, vs[s], cat, lh)
+            if c is not None:
+                cs.append(c)
+        if not cs:
+            return None
+        colors.append(np.median(cs, axis=0))
+    # 계열 색끼리 충분히 달라야 짝을 지을 수 있다
+    if any(np.abs(a - b).max() <= 30 for i, a in enumerate(colors) for b in colors[i + 1:]):
+        return None
+    cat_ids = {id(c) for c in cats}
+    words = [l for l in lines if id(l) not in cat_ids and _LETTER_RE.search(l["text"] or "")]
+    rows: list[list[dict]] = []
+    for w in sorted(words, key=_cy):
+        if rows and abs(_cy(w) - _cy(rows[-1][0])) <= 0.5 * lh:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    for row in rows:
+        box = [min(w["box"][0] for w in row), min(w["box"][1] for w in row),
+               max(w["box"][2] for w in row), max(w["box"][3] for w in row)]
+        found = {i: runs[0] for i, runs in _swatches(img, bg, colors, box, lh).items() if len(runs) == 1}
+        if len(found) != n_series:
+            continue
+        left_to_right = sorted(found, key=lambda i: found[i][0])
+        names: dict[int, str] = {}
+        for k, i in enumerate(left_to_right):
+            start = found[i][1] - 0.5 * lh
+            end = found[left_to_right[k + 1]][0] if k + 1 < len(left_to_right) else float("inf")
+            span = [w for w in row if start <= _cx(w) < end and _LETTER_RE.search(w["text"])]
+            if len(span) != 1:
+                # 네모 하나에 범례 글자가 둘 이상 걸리면(사이 계열의 네모를 못 찾은 것) 짝이 애매하다 → 포기.
+                # 실제 사례(빗금 누적 막대): 흰 바탕 빗금 층의 값을 OCR 이 못 읽어 계열이 2개만 남았고,
+                # 파랑·초록 네모 사이 "문화예술" + "운동" 을 한 이름으로 붙였다
+                break
+            text = re.sub(r"^[^A-Za-z가-힣]+|[^A-Za-z가-힣)]+$", "", span[0]["text"]).strip()
+            if not text:
+                break
+            names[i] = text
+        if len(names) == n_series:
+            return [names[i] for i in range(n_series)]
+    return None
+
+
+_LETTER_RE = re.compile(r"[A-Za-z가-힣]")
+
+
+def _value_layout(values: list[dict]) -> str:
+    """
+    한 항목 안의 값들 모양: "single"(값 1개) / "side"(옆으로 나란함: 묶은 막대) / "stacked"(같은 세로줄: 누적 막대) / "mixed".
+    두 값의 가로 가운데 차이가 값 글자 폭의 절반보다 작으면 같은 세로줄로 본다.
+    """
+    if len(values) <= 1:
+        return "single"
+    same_column = [abs(_cx(a) - _cx(b)) < 0.5 * min(a["box"][2] - a["box"][0], b["box"][2] - b["box"][0])
+                   for i, a in enumerate(values) for b in values[i + 1:]]
+    if all(same_column):
+        return "stacked"
+    if not any(same_column):
+        return "side"
+    return "mixed"
 
 
 _CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
@@ -198,12 +374,12 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     chart = block.get("chart_table")
     threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
-        chart = chart_to_table(lines, threshold)
+        chart = chart_to_table(lines, threshold, crop)
     elif chart is None and block.get("source") == "hwp" and lines:
         # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
         # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
         # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
-        chart = _hwp_chart(chart_to_table(lines, threshold) or parse_pie(lines, threshold), lines)
+        chart = _hwp_chart(chart_to_table(lines, threshold, crop) or parse_pie(lines, threshold), lines)
 
     # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
     # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다).
