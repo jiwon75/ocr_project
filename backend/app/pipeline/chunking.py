@@ -58,7 +58,9 @@ def build_units(structure: dict, results: dict[str, dict], skip_page_furniture: 
         if is_dropped(block, result, skip_page_furniture):
             continue
         btype = block["type"]
-        if btype == "image" and not (result or {}).get("chart_table") and (result or {}).get("edited_text") is None:
+        has_hwp_ocr = block.get("source") == "hwp" and bool(str((result or {}).get("ocr_text") or "").strip())
+        if (btype == "image" and not (result or {}).get("chart_table") and not has_hwp_ocr
+                and (result or {}).get("edited_text") is None):
             continue
         text = render_block(block, result, "txt").strip()
         if not text:
@@ -86,7 +88,7 @@ def _kind(btype: str, result: dict | None) -> str:
     (실제 사례: 1×1 표 안의 518자 본문, 10×1 표 안의 문항별 답안), 표로 다루면 긴 글에 오버랩이 빠지고 줄 단위로 잘린다.
     """
     if btype == "image":
-        return "table"  # 차트 값 표 (그림만 있는 블록은 build_units 에서 이미 뺐다)
+        return "table" if (result or {}).get("chart_table") else "text"
     if btype != "table":
         return "text"
     table = (result or {}).get("table") or {}
