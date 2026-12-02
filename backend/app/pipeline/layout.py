@@ -590,51 +590,101 @@ def _is_rule_row(row: np.ndarray, width: int) -> bool:
     return span >= 0.5 * width and len(cols) >= 0.9 * span
 
 
-def _split_stacked_tables(page_rgb: np.ndarray, bbox: list[float]) -> list[list[float]] | None:
+STACKED_TABLE_MIN_SIDE_PX = 20  # 이보다 얇은 조각(테두리 선 하나 등)은 표로 보지 않는다
+
+
+def _boxed(ink: np.ndarray) -> bool:
     """
-    위아래로 붙어 있는 선 있는 표 여러 개를 표마다 나눈다. 나눌 곳이 없으면 None.
-    나누는 곳: 가로로 완전히 빈 띠(STACKED_TABLE_MIN_GAP_PX 이상)인데, 띠 바로 위에 윗 표의 아래 테두리 선,
-    바로 아래에 아랫 표의 위 테두리 선이 둘 다 있는 곳.
-    선 없는 표는 행 사이도 비어 있어서 빈 띠만 보고 나누면 표 하나가 행마다 쪼개진다. 그래서 테두리 선이 있을 때만 나눈다.
+    조각이 선 있는 표인지: 가로 테두리 선이 2개 이상(STACKED_TABLE_MIN_SIDE_PX 이상 떨어져) 있고 세로 테두리 선도 1개 이상 있다.
+    네 변이 모두 닫혔는지는 보지 않는다. 레이아웃 상자가 표 끝을 잘라 먹거나(p8-b043 오른쪽 표: 오른쪽 테두리가 상자 밖),
+    이웃 글상자 모서리가 딸려 들어오면(p8-b015 왼쪽 표) 끝 줄이 표 테두리가 아닐 수 있어서다.
+    화살표(점선)·설명 글은 끊김 없는 긴 선이 없어 표로 보지 않는다.
     """
-    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
-    crop = page_rgb[y1:y2, x1:x2].astype(np.int16)
-    h, w = crop.shape[:2]
-    if h < 4 * STACKED_TABLE_MIN_GAP_PX or w < 10:
-        return None
-    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
-    ink = np.abs(crop - np.median(border, axis=0)).max(axis=2) > STACKED_TABLE_INK_DIFF
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    if len(rows) == 0 or len(cols) == 0:
+        return False
+    sub = ink[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+    h, w = sub.shape
+    if h < STACKED_TABLE_MIN_SIDE_PX or w < STACKED_TABLE_MIN_SIDE_PX:
+        return False
+    hr = [y for y in range(h) if _is_rule_row(sub[y], w)]
+    vr = [x for x in range(w) if _is_rule_row(sub[:, x], h)]
+    return len(hr) >= 2 and hr[-1] - hr[0] >= STACKED_TABLE_MIN_SIDE_PX and len(vr) >= 1
+
+
+def _table_gaps(ink: np.ndarray) -> list[tuple[int, int]]:
+    """
+    ink(행 × 열)에서 표 사이 빈 띠 목록 (첫 번째 축 기준).
+    띠 = 완전히 빈 줄이 STACKED_TABLE_MIN_GAP_PX 이상 이어진 곳. 띠로 나뉜 앞·뒤 조각 중 하나라도 선으로 닫힌 표(_boxed)여야 나눈다.
+    (표 → 화살표 → 표 처럼 표 옆에 표가 아닌 것이 있어도 나눌 수 있게. 바깥 테두리만 있는 선 없는 표는 테두리 선 조각이
+     얇아 표로 보지 않으므로 칸 사이 빈 띠에서 쪼개지지 않는다)
+    """
+    n = ink.shape[0]
     blank = ~ink.any(axis=1)
-    cuts, start = [], None
+    bands, start = [], None
     for y, b in enumerate(list(blank) + [False]):
         if b and start is None:
             start = y
         elif not b and start is not None:
-            a, e = start, y
+            if start > 0 and y < n and y - start >= STACKED_TABLE_MIN_GAP_PX:
+                bands.append((start, y))
             start = None
-            if a == 0 or e >= h or e - a < STACKED_TABLE_MIN_GAP_PX:
-                continue  # 블록 위·아래 여백은 표 사이 띠가 아니다
-            above = any(_is_rule_row(ink[r], w) for r in range(max(0, a - 4), a))
-            below = any(_is_rule_row(ink[r], w) for r in range(e, min(h, e + 4)))
-            if above and below:
-                cuts.append((a, e))
-    if not cuts:
-        return None
-    parts, top = [], 0
-    for a, e in cuts + [(h, h)]:
-        piece = ink[top:a]
-        rows, cols = np.flatnonzero(piece.any(axis=1)), np.flatnonzero(piece.any(axis=0))
-        if len(rows) and len(cols):
-            parts.append([float(x1 + cols[0]), float(y1 + top + rows[0]), float(x1 + cols[-1] + 1), float(y1 + top + rows[-1] + 1)])
-        top = e
-    return parts if len(parts) >= 2 else None
+    if not bands:
+        return []
+    edges = [0] + [v for band in bands for v in band] + [n]
+    segments = [(edges[i], edges[i + 1]) for i in range(0, len(edges), 2)]
+    boxed = [_boxed(ink[a:e]) for a, e in segments]
+    return [band for i, band in enumerate(bands) if boxed[i] or boxed[i + 1]]
 
 
-def split_stacked_tables(blocks: list[dict], page_rgb: np.ndarray) -> list[dict]:
+def _split_stacked_tables(page_rgb: np.ndarray, bbox: list[float]) -> list[tuple[list[float], bool]] | None:
     """
-    레이아웃 모델이 위아래로 붙은 표 여러 개를 표 블록 하나로 잡은 것을 표마다 블록으로 나눈다 (PDF·이미지 공통).
+    붙어 있는 선 있는 표 여러 개를 표마다 나눈다. 위아래로 붙은 것을 먼저 나누고, 나눈 조각마다 좌우로 붙은 것을 나눈다.
+    돌려주는 값: [(조각 상자, 선으로 닫힌 표인지)] — 나눌 곳이 없으면 None.
+    선 없는 표는 행·열 사이도 비어 있어서 빈 띠만 보고 나누면 표 하나가 쪼개진다. 그래서 띠 옆 조각이 선으로 닫힌 표일 때만 나눈다.
+    (실제 사례: 모델 테스트5.pdf 8쪽 p8-b048 위아래 표 3개, p8-b015 좌우 표 2개,
+     p8-b027 "표 → 화살표 → 표 2개" 가 각각 표 하나로 합쳐졌다)
+    """
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    crop = page_rgb[y1:y2, x1:x2].astype(np.int16)
+    h, w = crop.shape[:2]
+    if h < 2 * STACKED_TABLE_MIN_GAP_PX or w < 2 * STACKED_TABLE_MIN_GAP_PX:
+        return None
+    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+    ink = np.abs(crop - np.median(border, axis=0)).max(axis=2) > STACKED_TABLE_INK_DIFF
+
+    def pieces(region: tuple[int, int, int, int], axis: int) -> list[tuple[int, int, int, int]]:
+        """region(열0, 행0, 열1, 행1) 을 axis(0 = 위아래, 1 = 좌우) 방향 빈 띠로 나눈 조각들 (내용에 맞게 줄임)"""
+        c0, r0, c1, r1 = region
+        sub = ink[r0:r1, c0:c1]
+        gaps = _table_gaps(sub if axis == 0 else sub.T)
+        out, top = [], 0
+        for a, e in gaps + [(sub.shape[axis], sub.shape[axis])]:
+            part = sub[top:a] if axis == 0 else sub[:, top:a]
+            rows, cols = np.flatnonzero(part.any(axis=1)), np.flatnonzero(part.any(axis=0))
+            if len(rows) and len(cols):
+                if axis == 0:
+                    out.append((c0 + cols[0], r0 + top + rows[0], c0 + cols[-1] + 1, r0 + top + rows[-1] + 1))
+                else:
+                    out.append((c0 + top + cols[0], r0 + rows[0], c0 + top + cols[-1] + 1, r0 + rows[-1] + 1))
+            top = e
+        return out
+
+    parts = [q for p in pieces((0, 0, w, h), 0) for q in pieces(p, 1)]
+    if len(parts) < 2:
+        return None
+    return [([float(x1 + c0), float(y1 + r0), float(x1 + c1), float(y1 + r1)], _boxed(ink[r0:r1, c0:c1]))
+            for c0, r0, c1, r1 in parts]
+
+
+def split_stacked_tables(blocks: list[dict], page_rgb: np.ndarray, text_boxes=None) -> list[dict]:
+    """
+    레이아웃 모델이 위아래·좌우로 붙은 표 여러 개를 표 블록 하나로 잡은 것을 표마다 블록으로 나눈다 (PDF·이미지 공통).
     (실제 사례: 오류 리스트 10행 — 모델 테스트5.pdf 8쪽 p8-b048, 표 3개가 8행짜리 표 하나로 합쳐져
      두·세 번째 표의 머리줄 "학번 | 학생이름", "과목코드 | 과목명" 이 중간 행으로 들어갔다)
+    나뉜 조각 중 선 있는 표가 아닌 것은 표로 처리하면 칸이 없어 "추출 실패"가 되므로 다른 블록으로 둔다.
+      - 디지털 PDF 글자(text_boxes: 픽셀 상자 목록, 또는 그 목록을 돌려주는 함수 — 필요할 때만 PDF 를 읽게)가 들어 있으면 글 블록 (표 옆 설명 "Null (빈 문자열일 수 있지만…)" 이 최종 결과에서 빠지지 않게)
+      - 아니면 그림 블록 (표 사이 화살표 등)
     """
     out = []
     for b in blocks:
@@ -642,8 +692,15 @@ def split_stacked_tables(blocks: list[dict], page_rgb: np.ndarray) -> list[dict]
         if not parts:
             out.append(b)
             continue
-        for p in parts:
-            out.append({**b, "bbox": [round(v, 1) for v in p], "split_from": b["bbox"]})
+        for box, is_table in parts:
+            piece = {**b, "bbox": [round(v, 1) for v in box], "split_from": b["bbox"]}
+            if not is_table:
+                if callable(text_boxes):
+                    text_boxes = text_boxes()
+                has_text = any(box[0] <= (t[0] + t[2]) / 2 <= box[2] and box[1] <= (t[1] + t[3]) / 2 <= box[3]
+                               for t in text_boxes or [])
+                piece.update(type="text", label="text") if has_text else piece.update(type="image", label="image")
+            out.append(piece)
     return out
 
 
@@ -1007,7 +1064,14 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
         )
     blocks = split_side_by_side_images(blocks, page_rgb, image_rects, image_split_min_gap_px)
     if split_tables:
-        blocks = split_stacked_tables(blocks, page_rgb)
+        text_boxes = None
+        if pdf_path is not None and page_info.get("text_layer"):
+            def text_boxes():  # 표가 아닌 조각이 생겼을 때만 PDF 글자를 읽는다
+                from app.pipeline.preprocess import pdf_words_in_bbox
+
+                return [l["box"] for l in pdf_words_in_bbox(pdf_path, page_info["page"], [0, 0, w, h], page_info["scale"])
+                        if l["text"].strip()]
+        blocks = split_stacked_tables(blocks, page_rgb, text_boxes)
     if chart_split:
         blocks = split_chart_infographics(engines, page_rgb, blocks, chart_split["language"], chart_split["threshold"])
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로

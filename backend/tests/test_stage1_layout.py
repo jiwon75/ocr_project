@@ -436,8 +436,28 @@ def test_stacked_ruled_tables_are_split():
     ruled(211, 330)
     block = {"type": "table", "bbox": [15.0, 5.0, 285.0, 335.0]}
     out = split_stacked_tables([block], page)
-    assert len(out) == 3 and all(b["split_from"] == block["bbox"] for b in out)
+    assert len(out) == 3 and all(b["split_from"] == block["bbox"] and b["type"] == "table" for b in out)
     assert [round(b["bbox"][1]) for b in out] == [10, 131, 211]
+
+    # 좌우: 표 → 화살표(점선) → 표 → 설명 글. 표는 표로, 화살표는 그림, PDF 글자가 있는 조각은 글 블록으로 (p8-b027, p10-b013)
+    side = np.full((140, 700, 3), 255, np.uint8)
+
+    def boxed(x1, x2, y1=10, y2=120):
+        side[y1, x1:x2] = 0
+        side[y2, x1:x2] = 0
+        side[y1:y2 + 1, x1] = 0
+        side[y1:y2 + 1, x2 - 1] = 0
+        side[y1 + 20:y1 + 30, x1 + 10:x1 + 40] = 0
+
+    boxed(10, 200)
+    for x in range(230, 300, 20):
+        side[60:70, x:x + 12] = 0  # 점선 화살표
+    boxed(330, 500)
+    side[60:72, 540:680] = 0  # 설명 글 (선 아님: 높이가 있는 덩어리)
+    for x in range(540, 680, 6):
+        side[60:72, x] = 255
+    out = split_stacked_tables([{"type": "table", "bbox": [5.0, 5.0, 690.0, 130.0]}], side, text_boxes=[[545, 60, 675, 72]])
+    assert [b["type"] for b in out] == ["table", "image", "table", "text"]
 
     # 선 없는 표: 글자 줄 사이가 비어 있어도 나누지 않는다
     plain = np.full((200, 300, 3), 255, np.uint8)
