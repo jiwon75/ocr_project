@@ -410,7 +410,7 @@ python -m pytest -m "not models"    # 실제 모델 없이 빠르게 (약 1분)
 | `test_chunking.py` | 청크 크기·오버랩, 순서·누락 없음, 제목 붙이기, 작은 표는 소제목과 함께·표는 안 잘림·큰 표만 행 단위 분리, 열 1개 표 = 본문, 페이지 범위, 실패 표시 유지, 잘못된 설정 거절, chunks.json·DB·API, 수정 후 다시 만들기 |
 | `test_table_rows.py` | 표 → 줄 기록: 열 이름 붙이기, 합쳐진 칸 채우기, 이름 짐작 안 함(열N), 머리 행 없는 표, 실패·수정 칸, 뺄 표, 그래프 표·제목, 표 안의 표, 전체 폭 제목 줄, 큰 표 청크의 머리 행 반복, 파일·DB·API |
 | `test_board.py` | 게시판 목록(변환된 문서만, 최신순), 파일명 LIKE 부분 일치·특수문자, 업로드 날짜 기간(양 끝 포함), 잘못된 날짜, 페이지, 상세보기 |
-| `test_api_db.py` | 5MB 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
+| `test_api_db.py` | 크기 제한(MAX_FILE_SIZE_MB) 초과 413, 2개 업로드 거절, MIME 검사, uploaded_files/extracted_texts 행, 실패 파일은 결과 없음, retry 시 같은 행 갱신, FOREIGN KEY, WAL |
 
 - 시간 초과 테스트는 테스트 시간을 줄이려고 `PROCESS_TIMEOUT_SEC=3` 으로 바꾸고 "120초 걸리는 가짜 파일"을 넣습니다. 30이라는 값도 설정이라 같은 코드가 동작합니다.
 - 규칙·DB 테스트는 **가짜 엔진**(`tests/fakes.py`)을 씁니다. 실제 모델은 점수가 매번 조금씩 달라서 "0.42 면 실패" 같은 규칙을 정확히 검사하기 어렵기 때문입니다.

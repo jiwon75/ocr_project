@@ -175,7 +175,7 @@ def test_rule4_env_files_are_gitignored():
 
 def test_rule4_limits_not_hardcoded():
     """
-    시간 제한(30), 파일 크기(5MB) 같은 값을 config.py 밖의 "코드"에 직접 쓰지 않았는지 확인한다.
+    시간 제한(30), 파일 크기(MAX_FILE_SIZE_MB) 같은 값을 config.py 밖의 "코드"에 직접 쓰지 않았는지 확인한다.
     설명용 주석·docstring 은 제외하고, 실제 코드의 숫자와 문자열만 본다 (ast = 파이썬 코드를 구조로 읽는 표준 모듈).
     """
     import ast

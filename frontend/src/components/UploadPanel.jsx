@@ -6,7 +6,7 @@
  * [폴더 선택] 아래 "폴더에서 골라 변환" 버튼으로 폴더를 고르면, 그 폴더의 파일 목록을 onFolder 로 넘긴다.
  * 목록 보여 주기·고르기·차례대로 변환은 BatchPanel 이 한다. (여기서는 파일을 서버로 보내지 않는다)
  *
- * 서버도 똑같이 검사하지만, 5MB 넘는 파일을 다 올린 뒤에 거절당하면 사용자가 기다린 시간이 아깝기 때문에 먼저 막는다.
+ * 서버도 똑같이 검사하지만, 크기 제한을 넘는 파일을 다 올린 뒤에 거절당하면 사용자가 기다린 시간이 아깝기 때문에 먼저 막는다.
  */
 import { useState } from 'react'
 import { ACCEPT_EXTENSIONS, LANGUAGES, MAX_BATCH_FILES, MAX_FILE_SIZE_MB } from '../config'

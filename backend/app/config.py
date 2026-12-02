@@ -45,8 +45,8 @@ class Settings(BaseSettings):
     LOG_BACKUP_DAYS: int = 14  # 날짜별 로그 파일을 며칠치 보관할지
 
     # ---- 업로드 제한 ----
-    MAX_FILE_SIZE_MB: int = 10
-    MAX_PAGES: int = 30
+    MAX_FILE_SIZE_MB: int = 20  # 업로드 최대 크기(MB). frontend 의 VITE_MAX_FILE_SIZE_MB 와 같게 맞춘다
+    MAX_PAGES: int = 50
 
     # ---- 처리 시간 / 워커 ----
     PROCESS_TIMEOUT_SEC: int = 200  # 파일 하나(1~3단계 전체)의 처리 시간 제한
