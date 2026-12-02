@@ -21,7 +21,7 @@ from app.pipeline.processors.common import (
     sort_lines,
 )
 from app.pipeline.charts import parse_pie
-from app.pipeline.preprocess import pdf_words_in_bbox
+from app.pipeline.preprocess import flatten_on_white, pdf_words_in_bbox
 import re
 
 import numpy as np
@@ -942,7 +942,7 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         name = src.get("image_file")
         if name:
             with Image.open(ctx.storage.source_dir / name) as im:
-                im = im.convert("RGB")
+                im = flatten_on_white(im)  # 투명 부분은 흰 바탕 (그냥 RGB 로 바꾸면 검정이 될 수 있다)
                 im.save(ctx.storage.block_image(block["block_id"]))
                 crop = np.asarray(im)
     else:

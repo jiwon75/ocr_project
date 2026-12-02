@@ -383,3 +383,27 @@ def test_control_chars_cleaned_from_saved_results():
     assert strip_control_chars("칸1\t칸2\n둘째  줄") == "칸1\t칸2\n둘째  줄"  # 탭·줄바꿈·원래 공백은 그대로
     r = clean_result({"text": "A\x01 B", "lines": [{"text": "\x01 C"}], "confidence": None})
     assert r == {"text": "A B", "lines": [{"text": "C"}], "confidence": None}
+
+
+def test_transparent_image_flattened_on_white(tmp_path, storage):
+    """
+    실제 사례(교육부 보도자료 .hwpx 배너 "국민안전 플러스"): 54% 가 투명한 PNG 의 투명 픽셀 값이 (0,0,0) 이라
+    RGB 로 바꾸면 검정 바탕이 되어 화면 색이 원본과 달랐고, OCR 이 "플러스" 를 놓쳤다. 투명 부분은 흰 바탕에 얹는다.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from app.pipeline.preprocess import flatten_on_white, preprocess
+
+    rgba = np.zeros((40, 60, 4), np.uint8)  # 전부 투명 + 색 값 (0,0,0)
+    rgba[10:30, 10:50] = (250, 200, 60, 255)  # 가운데만 불투명한 노란 글자 자리
+    im = Image.fromarray(rgba, "RGBA")
+    out = np.asarray(flatten_on_white(im))
+    assert out[0, 0].tolist() == [255, 255, 255] and out[20, 20].tolist() == [250, 200, 60]
+    assert np.asarray(flatten_on_white(Image.new("RGB", (5, 5), (10, 20, 30))))[0, 0].tolist() == [10, 20, 30]  # 불투명 그림은 그대로
+
+    path = tmp_path / "logo.png"
+    im.save(path)
+    preprocess(path, "png", storage, None)
+    page = np.asarray(Image.open(storage.page_image(1)))
+    assert page[0, 0].tolist() == [255, 255, 255]  # 올린 투명 PNG 도 흰 바탕
