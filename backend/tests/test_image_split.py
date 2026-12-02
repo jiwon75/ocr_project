@@ -419,3 +419,36 @@ def test_picture_pattern_pieces_are_dropped():
     keep, drop = recheck_short_pieces(ctx, np.full((300, 300, 3), 255, np.uint8), lines, 0.8)
     assert [l["text"] for l in keep] == ["Q01", "기준", "OPEN", "주민센터"]  # OPEN → SPEN 처럼 한글이 아닌 다른 글자로는 바꾸지 않는다
     assert keep[1]["first_text"] == "DIE" and [l["text"] for l in drop] == ["111111110111"]
+
+
+def test_misread_bullet_next_to_text_is_dropped():
+    """오류 리스트 7행 p3-b010: "• GROUP BY, HAVING 절" 의 "•" 가 "+"(0.59) 로 따로 읽혀 칸 선 표가 포기했고,
+    구조 모델 표가 쓰여 "SQL 활용" 과 "관리 구문" 칸이 합쳐졌다. 바로 오른쪽에 글자가 붙은 낮은 신뢰도 기호는 글머리표로 뺀다.
+    신뢰도가 높거나 혼자 있는 "+"(표 안 값)는 그대로 둔다."""
+    from app.pipeline.processors.table import drop_bullet_marks
+
+    text = {"text": "GROUP BY, HAVING 절", "confidence": 0.95, "box": [270, 221, 502, 251]}
+    plus = {"text": "+", "confidence": 0.59, "box": [261, 228, 282, 242]}
+    kept, dropped = drop_bullet_marks([plus, text])
+    assert [l["text"] for l in kept] == ["GROUP BY, HAVING 절"] and dropped[0]["drop_reason"] == "bullet_mark"
+
+    sure = {**plus, "confidence": 0.97}
+    alone = {**plus, "box": [600, 228, 620, 242]}
+    assert [l["text"] for l in drop_bullet_marks([sure, text])[0]] == ["+", "GROUP BY, HAVING 절"]
+    assert [l["text"] for l in drop_bullet_marks([alone, text])[0]] == ["+", "GROUP BY, HAVING 절"]
+
+
+def test_uncertain_short_pieces_go_to_check_list():
+    """오류 리스트 15행: 취학통지 HWP 그림의 아이들 운동화가 "88"(0.86) 로 읽혀 그림 속 글자 맨 앞에 나왔다.
+    그림만으로는 진짜 숫자와 구분이 안 되므로, 짧은 숫자·영문 조각은 0.9 이상일 때만 본문에 넣고
+    아니면 "확인 필요"(low_confidence) 로 보여 준다. 0.8 미만 짧은 조각("87" 0.61)은 확인 목록에도 안 보인다."""
+    from app.pipeline.processors.common import filter_noise_lines
+
+    rows = [("88", 0.86), ("Q01", 1.0), ("87", 0.61), ("2027학년도초등학교", 1.0), ("센터명", 0.48), ("12", 0.95)]
+    lines = [{"text": t, "confidence": c, "box": [0, 30 * i, 100, 30 * i + 20]} for i, (t, c) in enumerate(rows)]
+    kept, dropped = filter_noise_lines(lines, 2, 0.8, short_piece_confidence=0.9)
+    assert [l["text"] for l in kept] == ["Q01", "2027학년도초등학교", "12"]
+    reasons = {l["text"]: l["drop_reason"] for l in dropped}
+    assert reasons == {"88": "low_confidence", "87": "short_fragment", "센터명": "low_confidence"}
+    # 기준을 안 주면(글 블록 등) 예전처럼 "88"(0.86) 도 본문에 남는다
+    assert "88" in [l["text"] for l in filter_noise_lines(lines, 2, 0.8)[0]]

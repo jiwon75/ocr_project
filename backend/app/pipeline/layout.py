@@ -577,6 +577,76 @@ def split_side_by_side_images(blocks: list[dict], page_rgb: np.ndarray, image_re
     return out
 
 
+STACKED_TABLE_MIN_GAP_PX = 6  # 표 사이 빈 띠가 이보다 얇으면(겹줄 테두리 사이 등) 나누지 않는다
+STACKED_TABLE_INK_DIFF = 40  # 배경색과 이만큼 이상 다르면 선·글자로 본다
+
+
+def _is_rule_row(row: np.ndarray, width: int) -> bool:
+    """가로 테두리 선인지: 블록 폭의 절반 이상에 걸쳐 거의 끊김 없이(90% 이상) 칠해진 줄"""
+    cols = np.flatnonzero(row)
+    if len(cols) == 0:
+        return False
+    span = cols[-1] - cols[0] + 1
+    return span >= 0.5 * width and len(cols) >= 0.9 * span
+
+
+def _split_stacked_tables(page_rgb: np.ndarray, bbox: list[float]) -> list[list[float]] | None:
+    """
+    위아래로 붙어 있는 선 있는 표 여러 개를 표마다 나눈다. 나눌 곳이 없으면 None.
+    나누는 곳: 가로로 완전히 빈 띠(STACKED_TABLE_MIN_GAP_PX 이상)인데, 띠 바로 위에 윗 표의 아래 테두리 선,
+    바로 아래에 아랫 표의 위 테두리 선이 둘 다 있는 곳.
+    선 없는 표는 행 사이도 비어 있어서 빈 띠만 보고 나누면 표 하나가 행마다 쪼개진다. 그래서 테두리 선이 있을 때만 나눈다.
+    """
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    crop = page_rgb[y1:y2, x1:x2].astype(np.int16)
+    h, w = crop.shape[:2]
+    if h < 4 * STACKED_TABLE_MIN_GAP_PX or w < 10:
+        return None
+    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+    ink = np.abs(crop - np.median(border, axis=0)).max(axis=2) > STACKED_TABLE_INK_DIFF
+    blank = ~ink.any(axis=1)
+    cuts, start = [], None
+    for y, b in enumerate(list(blank) + [False]):
+        if b and start is None:
+            start = y
+        elif not b and start is not None:
+            a, e = start, y
+            start = None
+            if a == 0 or e >= h or e - a < STACKED_TABLE_MIN_GAP_PX:
+                continue  # 블록 위·아래 여백은 표 사이 띠가 아니다
+            above = any(_is_rule_row(ink[r], w) for r in range(max(0, a - 4), a))
+            below = any(_is_rule_row(ink[r], w) for r in range(e, min(h, e + 4)))
+            if above and below:
+                cuts.append((a, e))
+    if not cuts:
+        return None
+    parts, top = [], 0
+    for a, e in cuts + [(h, h)]:
+        piece = ink[top:a]
+        rows, cols = np.flatnonzero(piece.any(axis=1)), np.flatnonzero(piece.any(axis=0))
+        if len(rows) and len(cols):
+            parts.append([float(x1 + cols[0]), float(y1 + top + rows[0]), float(x1 + cols[-1] + 1), float(y1 + top + rows[-1] + 1)])
+        top = e
+    return parts if len(parts) >= 2 else None
+
+
+def split_stacked_tables(blocks: list[dict], page_rgb: np.ndarray) -> list[dict]:
+    """
+    레이아웃 모델이 위아래로 붙은 표 여러 개를 표 블록 하나로 잡은 것을 표마다 블록으로 나눈다 (PDF·이미지 공통).
+    (실제 사례: 오류 리스트 10행 — 모델 테스트5.pdf 8쪽 p8-b048, 표 3개가 8행짜리 표 하나로 합쳐져
+     두·세 번째 표의 머리줄 "학번 | 학생이름", "과목코드 | 과목명" 이 중간 행으로 들어갔다)
+    """
+    out = []
+    for b in blocks:
+        parts = _split_stacked_tables(page_rgb, b["bbox"]) if b["type"] == "table" else None
+        if not parts:
+            out.append(b)
+            continue
+        for p in parts:
+            out.append({**b, "bbox": [round(v, 1) for v in p], "split_from": b["bbox"]})
+    return out
+
+
 def _ocr_region(engines, crop: np.ndarray, language: str) -> list[dict]:
     """crop 의 글자 줄을 찾아 읽는다 (crop 좌표). 2단계 ocr_lines 와 같은 방법."""
     from app.pipeline.processors.common import clean_line, drop_duplicate_lines, sort_lines
@@ -892,7 +962,7 @@ def absorb_diagram_text(blocks: list[dict]) -> list[dict]:
 def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_uncovered: bool = False,
                        sweep_min_height_ratio: float = 0.0, pdf_path: Path | None = None,
                        image_rects: list[list[float]] | None = None, image_split_min_gap_px: int = 0,
-                       chart_split: dict | None = None) -> list[dict]:
+                       chart_split: dict | None = None, split_tables: bool = True) -> list[dict]:
     """
     페이지 하나의 블록을 찾아 읽기 순서로 정렬해 돌려준다.
     블록을 하나도 못 찾으면 페이지 전체를 text 블록 하나로 둔다.
@@ -917,6 +987,8 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
             }
         )
     blocks = split_side_by_side_images(blocks, page_rgb, image_rects, image_split_min_gap_px)
+    if split_tables:
+        blocks = split_stacked_tables(blocks, page_rgb)
     if chart_split:
         blocks = split_chart_infographics(engines, page_rgb, blocks, chart_split["language"], chart_split["threshold"])
     # 표 블록 안에 거의 다 들어간 다른 블록은 뺀다. 표 처리가 표 영역의 모든 글자를 표 칸·표 위·표 아래로 이미 쓰므로
@@ -962,7 +1034,7 @@ def detect_page_blocks(engines, page_rgb: np.ndarray, page_info: dict, sweep_unc
 
 def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, sweep_uncovered: bool = False,
                sweep_min_height_ratio: float = 0.0, image_split_min_gap_px: int = 0,
-               chart_threshold: float | None = None) -> dict:
+               chart_threshold: float | None = None, split_tables: bool = True) -> dict:
     """
     받는 값: 전처리 결과, 저장소, 엔진, {"doc_id", "file_name", "language"}, 블록 밖 글자 다시 찾기 여부
     돌려주는 값: structure dict (structure.json 에도 저장됨)
@@ -983,7 +1055,8 @@ def run_layout(prepared: dict, storage: DocStorage, engines, doc_meta: dict, swe
                                                                   pdf_path if page.get("text_layer") else None,
                                                                   image_rects, image_split_min_gap_px,
                                                                   {"language": doc_meta["language"], "threshold": chart_threshold}
-                                                                  if chart_threshold is not None else None)))
+                                                                  if chart_threshold is not None else None,
+                                                                  split_tables)))
         blocks = assign_block_ids(pages_blocks)
 
     structure = {

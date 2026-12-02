@@ -56,7 +56,8 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         with stage_log("layout", doc_id, name) as _:
             structure = run_layout(prepared, storage, engines, {"doc_id": doc_id, "file_name": name, "language": job["language"]},
                                    settings.LAYOUT_SWEEP_UNCOVERED_TEXT, settings.LAYOUT_SWEEP_MIN_HEIGHT_RATIO, settings.IMAGE_SPLIT_MIN_GAP_PX,
-                                   settings.OCR_CONFIDENCE_THRESHOLD if settings.LAYOUT_SPLIT_CHARTS else None)
+                                   settings.OCR_CONFIDENCE_THRESHOLD if settings.LAYOUT_SPLIT_CHARTS else None,
+                                   split_tables=settings.LAYOUT_SPLIT_STACKED_TABLES)
         total = len(structure["blocks"])
         logger.info(f"블록 {total}개 검출", extra=log_ctx(doc_id, name, "layout"))
 

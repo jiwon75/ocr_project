@@ -178,6 +178,32 @@ def drop_stray_lines(lines: list[dict], crop: np.ndarray, bbox: list[float], off
 _BULLET_PREFIX_RE = re.compile(r"^[\s·•∙●▪◦‧・]+")
 
 
+_MISREAD_BULLETS = set("+*×xo°")
+
+
+def _misread_bullet(line: dict, lines: list[dict]) -> bool:
+    """
+    "•" 를 다른 기호로 잘못 읽은 조각인지: 기호 한 글자이고, 신뢰도가 낮고(0.8 미만), 같은 높이 바로 오른쪽에 글자 줄이 붙어 있다.
+    (실제 사례: 오류 리스트 7행 SQLD 요약노트 3쪽 p3-b010 — "• GROUP BY, HAVING 절" 의 "•" 가 "+"(0.59) 로 따로 읽혀
+     칸 선 표가 "선 없는 열이 더 있다" 고 보고 포기했다. 그 결과 구조 모델 표가 쓰여 "SQL 활용" 과 "관리 구문" 칸이 합쳐졌다)
+    표 안 값 "+" 처럼 신뢰도가 높거나 옆에 붙은 글자가 없는 기호는 그대로 둔다.
+    """
+    t = (line.get("text") or "").strip()
+    conf = line.get("confidence")
+    if len(t) != 1 or t not in _MISREAD_BULLETS or conf is None or conf >= 0.8:
+        return False
+    x1, y1, x2, y2 = line["box"]
+    hgt = max(y2 - y1, 1)
+    for o in lines:
+        if o is line or meaningful_chars(o.get("text")) < 2:
+            continue
+        ox1, oy1, ox2, oy2 = o["box"]
+        same_row = min(y2, oy2) - max(y1, oy1) > 0.5 * min(hgt, oy2 - oy1)
+        if same_row and ox1 > x1 and ox1 - x2 <= 2 * hgt:  # 오른쪽 줄 상자가 기호와 살짝 겹쳐 잡히기도 한다
+            return True
+    return False
+
+
 def drop_bullet_marks(lines: list[dict]) -> tuple[list[dict], list[dict]]:
     """
     표 칸 글자 앞의 글머리 기호(·, • 등)를 뗀다. 기호만 따로 잡힌 조각은 줄에서 뺀다. 돌려주는 값: (남길 줄, 뺀 줄)
@@ -190,6 +216,9 @@ def drop_bullet_marks(lines: list[dict]) -> tuple[list[dict], list[dict]]:
     for l in lines:
         text = l.get("text") or ""
         if text.strip() and not _BULLET_PREFIX_RE.sub("", text):  # 글머리 기호만 있는 조각 ("-" 같은 값은 그대로 둔다)
+            dropped.append({**l, "drop_reason": "bullet_mark"})
+            continue
+        if _misread_bullet(l, lines):
             dropped.append({**l, "drop_reason": "bullet_mark"})
             continue
         stripped = _BULLET_PREFIX_RE.sub("", text)

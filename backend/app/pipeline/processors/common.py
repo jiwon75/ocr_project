@@ -92,9 +92,25 @@ def crop_block(ctx: ProcessContext, block: dict) -> tuple[np.ndarray, tuple[floa
     page = ctx.page_rgb(block["page"])
     h, w = page.shape[:2]
     pad = ctx.settings.CROP_PADDING_PX
-    x1, y1, x2, y2 = block["bbox"]
-    x1, y1 = max(0, int(x1) - pad), max(0, int(y1) - pad)
-    x2, y2 = min(w, int(round(x2)) + pad), min(h, int(round(y2)) + pad)
+    bx1, by1, bx2, by2 = block["bbox"]
+    x1, y1 = max(0, int(bx1) - pad), max(0, int(by1) - pad)
+    x2, y2 = min(w, int(round(bx2)) + pad), min(h, int(round(by2)) + pad)
+    if block.get("split_from"):
+        # 한 블록에서 나뉜 이웃 조각(붙어 있던 표·그림)과는 사이가 여백보다 좁을 수 있다. 여백이 이웃 쪽으로 넘어가면
+        # 이웃 표의 테두리 선이 들어와 빈 행이 생겼다 (모델 테스트5.pdf p8-b048 가운데 표: 표 사이 띠 10px < 여백 12px).
+        # 그래서 이웃과의 가운데까지만 여백을 둔다
+        for o in ctx.structure.get("blocks", []):
+            if o is block or o.get("split_from") != block["split_from"] or o.get("page") != block.get("page"):
+                continue
+            ox1, oy1, ox2, oy2 = o["bbox"]
+            if oy2 <= by1:
+                y1 = max(y1, int((oy2 + by1) / 2))
+            elif oy1 >= by2:
+                y2 = min(y2, int(round((by2 + oy1) / 2)))
+            elif ox2 <= bx1:
+                x1 = max(x1, int((ox2 + bx1) / 2))
+            elif ox1 >= bx2:
+                x2 = min(x2, int(round((bx2 + ox1) / 2)))
     crop = page[y1:y2, x1:x2]
     Image.fromarray(crop).save(ctx.storage.block_image(block["block_id"]))
     return crop, (float(x1), float(y1))
@@ -703,7 +719,16 @@ def recheck_short_pieces(ctx: ProcessContext, img: np.ndarray, lines: list[dict]
     return [l for l in out if l is not None], drop
 
 
-def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float, keep_short: bool = False) -> tuple[list[dict], list[dict]]:
+SHORT_PIECE_MAX_CHARS = 2  # 한글 없이 이 글자 수 이하인 조각("88", "87")은 그림 무늬일 때가 많다
+
+
+def _short_latin_piece(text: str) -> bool:
+    """한글이 없고 의미 있는 글자가 SHORT_PIECE_MAX_CHARS 이하인 조각 ("88", "X0")"""
+    return not _HANGUL_RE.search(text or "") and meaningful_chars(text) <= SHORT_PIECE_MAX_CHARS
+
+
+def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float, keep_short: bool = False,
+                       short_piece_confidence: float | None = None) -> tuple[list[dict], list[dict]]:
     """
     그림 속 글자에서 잡음 조각을 걸러낸다. 돌려주는 값: (남길 줄, 버린 줄)
     (실제 사례: 'TR 심화 STORM-FIT 완전 정복.pdf' 4쪽 p4-b002 사진에서 땋은 머리·후드 끈이 글자로 검출되어
@@ -718,11 +743,20 @@ def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float,
         conf = l.get("confidence")
         too_short = not keep_short and min_chars > 0 and n < min_chars
         too_unsure = min_confidence > 0 and conf is not None and conf < min_confidence
+        short_piece = not keep_short and _short_latin_piece(l.get("text"))
         if n == 0 or too_short:
+            dropped.append({**l, "drop_reason": "short_fragment"})
+        elif too_unsure and short_piece:
+            # 신뢰도 낮은 짧은 숫자·영문 조각은 그림 무늬일 때가 많아 "확인 필요" 에도 보여 주지 않는다 (결과 JSON 에는 남는다)
             dropped.append({**l, "drop_reason": "short_fragment"})
         elif too_unsure:
             # 글자 수는 충분한데 신뢰도만 낮은 줄: 잡음이 아니라 흐린 진짜 글자일 수 있어 화면에 따로 보여 준다 [규칙 2]
             # (실제 사례: 오류 리스트 27행 촬영 공문 — 표 머리줄 "센터명"(0.48), 맨 아래 "붙임 1. …끝."(0.77) 이 표시 없이 빠졌다)
+            dropped.append({**l, "drop_reason": "low_confidence"})
+        elif short_piece and short_piece_confidence is not None and conf is not None and conf < short_piece_confidence:
+            # 짧은 숫자·영문 조각은 더 확실해야 본문에 넣는다. 아니면 지우지 않고 "확인 필요" 로 보여 준다 [규칙 2]
+            # (실제 사례: 오류 리스트 15행 취학통지 HWP 그림 — 아이들 운동화가 "88"(0.86) 로 읽혔다.
+            #  키워 다시 읽어도 "88"(0.96), 획 진하기도 글자와 같아 그림만으로는 진짜 숫자와 구분할 수 없다)
             dropped.append({**l, "drop_reason": "low_confidence"})
         else:
             kept.append(l)

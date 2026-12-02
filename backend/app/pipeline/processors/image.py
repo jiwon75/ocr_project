@@ -1050,7 +1050,8 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         lines = _sort_image_reading_order(lines)
 
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
-    lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart)
+    lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart,
+                                        short_piece_confidence=getattr(ctx.settings, "IMAGE_OCR_SHORT_PIECE_CONFIDENCE", None))
     dropped = removed + dropped  # [규칙 2] 뺀 줄은 모두 결과 JSON 에 남긴다
     if block.get("source") == "text-layer" and crop is not None and ctx.pdf_path is not None:
         info = ctx.page_info(block["page"])
