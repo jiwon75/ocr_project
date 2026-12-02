@@ -1081,6 +1081,7 @@ button.danger:hover:not(:disabled) {
 
 /* 그림 속 글자: 그림 안 글줄대로 줄바꿈해서 보여 준다 */
 .sub.ocr-text { white-space: pre-line; }
+.sub.ocr-unsure { color: #c2410c; opacity: 0.85; }
 
 /* ---------- 문서 작업 화면 다듬기 ---------- */
 :root {
@@ -1693,4 +1694,17 @@ button.primary:hover:not(:disabled) {
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* HWP 미리보기 블록 번호 라벨 (PageViewer). PDF 화면의 상자 라벨과 같은 역할 */
+.hwp-block-label {
+  display: table;
+  margin-bottom: 2px;
+  padding: 0 5px;
+  border-radius: 3px;
+  color: #fff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: nowrap;
 }
