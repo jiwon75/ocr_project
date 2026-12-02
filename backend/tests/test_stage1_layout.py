@@ -302,7 +302,7 @@ def test_missed_text_band_is_reread():
     """SQLD 요약노트 2쪽 머리말 "꿈꾸는 / 라이언": 블록 전체로는 윗줄만 검출됐다. 상자가 없는 잉크 띠(아랫줄)만 잘라 다시 읽는다."""
     import numpy as np
     from types import SimpleNamespace
-    from app.pipeline.processors.text import _ink_bands, reread_missed_bands
+    from app.pipeline.processors.common import _ink_bands, reread_missed_bands
 
     crop = np.full((164, 264, 3), (250, 240, 215), np.uint8)
     for x in range(40, 220, 12):

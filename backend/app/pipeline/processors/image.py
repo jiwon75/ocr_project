@@ -14,9 +14,17 @@ from app.pipeline.processors.common import (
     aggregate_confidence,
     base_result,
     crop_block,
+    drop_inner_fragments,
+    filter_noise_lines,
+    is_mark_chunk,
     join_lines,
+    meaningful_chars,
     now,
     ocr_lines,
+    ocr_upscaled,
+    recheck_short_pieces,
+    rejoin_split_words,
+    reread_missed_bands,
     read_source,
     sort_lines,
 )
@@ -506,7 +514,7 @@ def line_to_table(lines: list[dict], threshold: float, img: np.ndarray | None = 
     # (실제 사례: 파란 선 옆 점을 읽은 "C" 가 "C = 파랑" 범례가 되어 진짜 "수출 = 파랑" 과 겹쳤다)
     top = min(_cy(n) for n in nums)
     legend_words = [p for w in words if _cy(w) < top and id(w) not in {id(c) for c in cats}
-                    for p in _split_words(w) if not _is_noise_chunk(p["text"])]
+                    for p in _split_words(w) if not is_mark_chunk(p["text"])]
     legend = _line_legend(img, legend_words, set(), lh)
     if not legend:
         return None
@@ -825,7 +833,7 @@ def _split_number_lines(lines: list[dict]) -> list[dict]:
         text = l["text"] or ""
         chunks = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
         numeric = [(a, b) for a, b in chunks if _NUMBER_RE.match(text[a:b])]
-        noise = [(a, b) for a, b in chunks if (a, b) not in numeric and _is_noise_chunk(text[a:b])]
+        noise = [(a, b) for a, b in chunks if (a, b) not in numeric and is_mark_chunk(text[a:b])]
         if len(chunks) < 2 or not numeric or len(numeric) + len(noise) != len(chunks):
             out.append(l)
             continue
@@ -834,11 +842,6 @@ def _split_number_lines(lines: list[dict]) -> list[dict]:
         for a, b in numeric:
             out.append({**l, "text": text[a:b], "box": [x0 + (x1 - x0) * a / n, y0, x0 + (x1 - x0) * b / n, y1]})
     return out
-
-
-def _is_noise_chunk(t: str) -> bool:
-    """점·네모 같은 표시를 글자로 잘못 읽은 조각: 한글이 없고 영문 1글자 이하인 것 ("C", "¤", "•")."""
-    return not re.search(r"[가-힣]", t) and len(re.findall(r"[A-Za-z]", t)) <= 1 and not re.search(r"\d", t)
 
 
 def _split_words(line: dict) -> list[dict]:
@@ -866,28 +869,6 @@ def _value_layout(values: list[dict]) -> str:
     return "mixed"
 
 
-_CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
-
-
-def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float, keep_short: bool = False) -> tuple[list[dict], list[dict]]:
-    """
-    그림 속 글자에서 잡음 조각을 걸러낸다. 돌려주는 값: (남길 줄, 버린 줄)
-    (실제 사례: 'TR 심화 STORM-FIT 완전 정복.pdf' 4쪽 p4-b002 사진에서 땋은 머리·후드 끈이 글자로 검출되어
-     "- 1 S V 8 NIKE STORM-FIT SWIFT" 로 나왔다. 실제 글자는 "NIKE STORM-FIT SWIFT" 뿐)
-      - 글자(한글·영문·숫자)가 min_chars 개보다 적은 조각: "-", "S", "8" 같은 한 글자 조각 (keep_short 면 이 기준은 안 씀)
-      - 신뢰도가 min_confidence 보다 낮은 조각
-    [규칙 2] 버린 줄도 지우지 않고 결과 JSON(ocr_dropped_lines)에 남긴다.
-    """
-    kept, dropped = [], []
-    for l in lines:
-        n = len(_CHAR_RE.findall(l.get("text") or ""))
-        conf = l.get("confidence")
-        too_short = not keep_short and min_chars > 0 and n < min_chars
-        too_unsure = min_confidence > 0 and conf is not None and conf < min_confidence
-        (dropped if too_short or too_unsure or n == 0 else kept).append(l)
-    return kept, dropped
-
-
 def merge_text_layer(ocr: list[dict], stored: list[dict], offset: tuple[float, float]) -> list[dict]:
     """
     디지털 PDF 의 그림 블록: 그림 위에 PDF 글자로 적힌 설명(파일에 저장된 글자)은 그대로 쓰고,
@@ -898,7 +879,7 @@ def merge_text_layer(ocr: list[dict], stored: list[dict], offset: tuple[float, f
     """
     ox, oy = offset
     tl = [{**l, "box": [l["box"][0] - ox, l["box"][1] - oy, l["box"][2] - ox, l["box"][3] - oy]}
-          for l in stored if (l.get("text") or "").strip() and _CHAR_RE.search(l["text"])]
+          for l in stored if (l.get("text") or "").strip() and meaningful_chars(l["text"])]
     if not tl:
         return ocr
 
@@ -928,13 +909,94 @@ def _hwp_chart(table: dict | None, lines: list[dict]) -> dict | None:
     return table
 
 
+def chart_from_lines(lines: list[dict], threshold: float, crop) -> dict | None:
+    """
+    그래프 글자 줄 → 값 표. 아래 규칙을 차례로 해 보고 처음으로 모양이 맞는 표를 쓴다 (안 맞으면 None).
+    PDF·이미지(레이아웃이 chart 로 본 그림)와 HWP 그림이 같은 목록을 쓴다.
+    예전에는 두 곳에 목록이 따로 있어서, 새 그래프 종류를 한쪽에만 넣는 일이 생겼다 (HWP 에는 기운 이름·선 끝 값 규칙이 없었다).
+    순서: 세로 막대 → 가로 막대 → 묶은 가로 막대 → 꺾은선 → 원그래프(가운데 값, 범례 값) → 기운 이름 막대 → 선 끝 값
+    """
+    builders = (
+        lambda: chart_to_table(lines, threshold, crop),
+        lambda: hbar_to_table(lines, threshold, crop),
+        lambda: hbar_grouped_to_table(lines, threshold, crop),
+        lambda: line_to_table(lines, threshold, crop),
+        lambda: parse_pie(lines, threshold),
+        lambda: pie_legend_to_table(lines, threshold),
+        lambda: rotated_bars_to_table(lines, threshold),
+        lambda: end_labels_to_table(lines, threshold),
+    )
+    for build in builders:
+        table = build()
+        if table:
+            return table
+    return None
+
+
+IMAGE_REREAD_MAX_BANDS = 5  # 그림 하나에서 놓친 줄을 다시 읽는 띠 수 (사진의 무늬 띠가 많으면 오래 걸린다)
+
+
+def reread_image_text(ctx: ProcessContext, img: np.ndarray, lines: list[dict], block: dict,
+                      offset: tuple[float, float]) -> tuple[list[dict], list[str], list[dict]]:
+    """
+    그림 속 글자 중 잘 안 읽힌 것을 다시 읽고, 그림 무늬를 글자로 읽은 조각을 뺀다 (글 블록과 같은 장치를 쓴다: common.py).
+    돌려주는 값: (줄 목록, 한 일 목록, 뺀 줄 목록)
+      - "upscaled"   : 글자가 하나도 없거나 작으면 그림을 2배로 키워 다시 읽고, 글자가 더 많이 읽혔으면 그것을 쓴다
+      - "missed_band": 글자 같은 잉크가 있는데 검출 상자가 없는 가로 띠를 잘라 다시 읽어 더한다
+      - "split_word" : 바짝 붙은 한두 글자 조각을 합쳐 다시 읽는다
+      - "recheck"    : 한글 없는 짧은 조각을 키워 다시 읽어 한글로 더 확실히 읽히면 바꾼다 (흔들리는 조각은 뺀 줄로)
+      - 다른 줄 상자 안에 든 짧은 영문·숫자 조각은 뺀 줄로
+    [규칙 2] 다시 읽은 줄도 신뢰도는 그대로 남고, 낮으면 아래 잡음 거르기·"추출 실패" 판정을 똑같이 받는다.
+    """
+    s = ctx.settings
+    done = []
+    h, w = img.shape[:2]
+    # 글자(한글·영문·숫자)가 없는 줄(" " 등)만 있으면 못 읽은 것으로 본다
+    # (실제 사례: HWP 로고 "대체불가 대한민국" 210×44px — 두 줄이 상자 하나로 잡혀 영문 " "(0.72)로 읽혔다. 3배로 키우니 "대한민국"(0.98))
+    real = [l for l in lines if meaningful_chars(l["text"])]
+    heights = sorted(l["box"][3] - l["box"][1] for l in real)
+    tiny = min(h, w) < 2 * s.IMAGE_REREAD_SMALL_PX  # 그림 자체가 아주 작으면(로고) 글자 높이와 상관없이 키운다
+    small = not real or tiny or heights[len(heights) // 2] < s.IMAGE_REREAD_SMALL_PX
+    if small and max(h, w) <= s.IMAGE_REREAD_MAX_SIDE:
+        bigger = ocr_upscaled(ctx, img, 3 if tiny else 2)
+
+        def sure_chars(ls):  # 신뢰도 기준을 넘는 줄의 글자만 센다 (잡음 조각까지 세면 "OPEN" 이 "PEN" + "X0" 으로 바뀌었다)
+            return sum(meaningful_chars(l["text"]) for l in ls
+                       if l.get("confidence") is None or l["confidence"] >= s.IMAGE_OCR_MIN_CONFIDENCE)
+
+        if sure_chars(bigger) > sure_chars(lines):
+            lines = bigger
+            done.append("upscaled")
+    # 블록 안쪽만 (자를 때 둔 여백에 걸린 옆 블록 글자는 빼고). HWP 그림은 그림 전체가 블록이다
+    if block.get("bbox"):
+        inside_y = (block["bbox"][1] - offset[1], block["bbox"][3] - offset[1])
+    else:
+        inside_y = (0, h)
+    # 큰 그림은 띠마다 그림 폭 그대로 다시 검출해 매우 느리다 (실제: 3240×3240 HWP 그림 하나에 약 10분). 키워 읽기와 같은 크기 제한을 쓴다
+    missed = reread_missed_bands(ctx, img, lines, inside_y, max_bands=IMAGE_REREAD_MAX_BANDS) if max(h, w) <= s.IMAGE_REREAD_MAX_SIDE else []
+    if missed:
+        lines = sort_lines(lines + missed)
+        done.append("missed_band")
+    joined = rejoin_split_words(ctx, img, lines)
+    if len(joined) < len(lines):
+        lines = joined
+        done.append("split_word")
+    # 그림 무늬를 글자로 읽은 조각 빼기 (오류 리스트 A2: 스프링 고리 → "111111110111", 큰 글자 획 → "LLL")
+    lines, inner = drop_inner_fragments(lines)
+    lines, unstable = recheck_short_pieces(ctx, img, lines, s.IMAGE_OCR_MIN_CONFIDENCE)
+    if any(l.get("reread") == "recheck" for l in lines):
+        done.append("recheck")
+    dropped = [{**l, "drop_reason": "inner_fragment"} for l in inner] + [{**l, "drop_reason": "unstable_reread"} for l in unstable]
+    return lines, done, dropped
+
+
 def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     """
     받는 값: 처리 상자, 이미지 블록
     돌려주는 값: 블록 결과 dict (image_path, ocr_text, ocr_confidence 포함)
     """
     result = base_result(block)
-    crop = None
+    crop, offset = None, (0.0, 0.0)
 
     if block.get("source") == "hwp":
         # HWP 안에 들어 있던 그림 파일을 PNG 로 바꿔 저장한다 (화면에서 형식 구분 없이 보여 주기 위해)
@@ -967,28 +1029,29 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
     chart = block.get("chart_table")
     threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
     if chart is None and block.get("label") == "chart" and lines:
-        chart = (chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
-                 or hbar_grouped_to_table(lines, threshold, crop)
-                 or line_to_table(lines, threshold, crop) or pie_legend_to_table(lines, threshold)
-                 or rotated_bars_to_table(lines, threshold) or end_labels_to_table(lines, threshold))
+        chart = chart_from_lines(lines, threshold, crop)
     elif chart is None and block.get("source") == "hwp" and lines:
         # HWP 그림은 레이아웃 모델을 거치지 않아 그래프인지 모른다 (label 이 hwp:picture).
-        # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다 (막대 → 안 되면 원그래프).
-        # 두 규칙 모두 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
-        chart = _hwp_chart(chart_to_table(lines, threshold, crop) or hbar_to_table(lines, threshold, crop)
-                           or hbar_grouped_to_table(lines, threshold, crop)
-                           or line_to_table(lines, threshold, crop) or parse_pie(lines, threshold)
-                           or pie_legend_to_table(lines, threshold), lines)
+        # 그래서 표 변환을 일단 시도해 보고, 모양이 맞을 때만 그래프로 본다.
+        # 규칙들이 짐작해 채우지 않아서(항목마다 값 개수가 같아야, 합이 100 이어야) 인포그래픽·로고는 None 이 된다
+        chart = _hwp_chart(chart_from_lines(lines, threshold, crop), lines)
 
     # 그래프는 막대 위 값·축 눈금이 한 줄에 나란히 읽히는 게 자연스러워 예전 줄 순서로 둔다
     # (저장된 그림 40개 비교: 칸 단위로 읽으면 도식·인포그래픽은 좋아지고 막대·꺾은선 그래프는 값과 눈금이 섞였다).
     # 표 변환이 줄의 행 번호를 쓰므로 칸 단위 정렬은 변환 뒤에 한다
     is_chart = block.get("label") == "chart" or chart is not None
+    removed = []
     if not is_chart:
+        if crop is not None and not ocr_error and getattr(ctx.settings, "IMAGE_OCR_REREAD", False):
+            # 그래프는 빼고 다시 읽는다 (값·눈금 위치로 표를 만드므로 줄이 바뀌면 안 된다). 색을 뒤집어 읽었으면 뒤집은 그림으로
+            lines, reread, removed = reread_image_text(ctx, 255 - crop if result.get("ocr_inverted") else crop, lines, block, offset)
+            if reread:
+                result["ocr_reread"] = reread
         lines = _sort_image_reading_order(lines)
 
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
     lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart)
+    dropped = removed + dropped  # [규칙 2] 뺀 줄은 모두 결과 JSON 에 남긴다
     if block.get("source") == "text-layer" and crop is not None and ctx.pdf_path is not None:
         info = ctx.page_info(block["page"])
         stored = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"])

@@ -26,6 +26,7 @@ from app.pipeline.processors.common import (
     crop_block,
     join_lines,
     judge_text,
+    meaningful_chars,
     now,
     read_lines,
     read_source,
@@ -829,7 +830,7 @@ def _row_pieces(lines: list[dict], threshold: float, agg: str) -> tuple[list[dic
     """
     # 글자·숫자가 2개 미만인 조각("o", "D", 아이콘)도 잡음으로 본다
     keep = [l for l in lines if (l.get("confidence") is None or l["confidence"] >= threshold)
-            and len(_MEANINGFUL_RE.findall(l["text"])) >= 2]
+            and meaningful_chars(l["text"]) >= 2]
     dropped = [l for l in lines if l not in keep]
     rows: dict[int, list[dict]] = {}
     for line in sort_lines(keep):
@@ -1086,9 +1087,6 @@ def _merge_columns(cells: list[dict], col: int) -> list[dict]:
     return keep
 
 
-_MEANINGFUL_RE = re.compile(r"[0-9A-Za-z가-힣]")
-
-
 def _equalized_x2(piece: np.ndarray) -> np.ndarray:
     """
     흑백으로 바꿔 밝기 분포를 고르게 펴고(histogram equalization) 2배로 키운다.
@@ -1116,7 +1114,7 @@ def _needs_reread(cell: dict, row_lines: list[dict], threshold: float) -> bool:
     row_h = max(l["box"][3] for l in row_lines) - min(l["box"][1] for l in row_lines)
     own_h = max(l["box"][3] for l in lines) - min(l["box"][1] for l in lines)
     low = any(l.get("confidence") is not None and l["confidence"] < threshold for l in lines)
-    return low or not _MEANINGFUL_RE.search(text) or own_h < 0.5 * row_h
+    return low or not meaningful_chars(text) or own_h < 0.5 * row_h
 
 
 def reread_empty_cells(ctx: ProcessContext, crop, cells: list[dict], threshold: float) -> list[dict]:
@@ -1158,7 +1156,7 @@ def reread_empty_cells(ctx: ProcessContext, crop, cells: list[dict], threshold: 
     best: dict[int, tuple[dict, dict, list]] = {}  # id(cell) → (cell, 가장 점수 높은 결과, 상자)
     for (cell, box), rec in zip(targets, ctx.engines.recognize(images, ctx.language)):
         rec = clean_line(rec)
-        if not _MEANINGFUL_RE.search(rec["text"] or ""):
+        if not meaningful_chars(rec["text"] or ""):
             continue
         prev = best.get(id(cell))
         if prev is None or rec["confidence"] > prev[1]["confidence"]:
@@ -1173,7 +1171,7 @@ def reread_empty_cells(ctx: ProcessContext, crop, cells: list[dict], threshold: 
             continue
         old = cell["_lines"]
         old_text = " ".join(l["text"] for l in old).strip()
-        old_meaningless = bool(old) and not _MEANINGFUL_RE.search(old_text)
+        old_meaningless = bool(old) and not meaningful_chars(old_text)
         if rec["confidence"] >= threshold or old_meaningless:
             line = {**rec, "box": box, "reread": True, "replaced": [l["text"] for l in old] or None}
             cell["_lines"] = [line]
