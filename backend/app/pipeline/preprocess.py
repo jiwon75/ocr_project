@@ -49,13 +49,28 @@ def preprocess(file_path: Path, file_type: str, storage: DocStorage, settings: S
     raise PipelineError("preprocess", "corrupted_file", user_message("corrupted_file"))
 
 
+def flatten_on_white(im: Image.Image) -> Image.Image:
+    """
+    그림 → RGB. 투명한 부분은 흰 바탕에 얹는다 (문서·화면에서 투명 부분은 흰 종이가 비쳐 보이므로).
+    convert("RGB") 만 하면 투명 정보를 버리고 그 자리에 숨어 있던 색 값이 드러난다.
+    실제 사례(교육부 보도자료 .hwpx 배너 "국민안전 플러스"): 54% 가 투명한 PNG 인데 투명 픽셀 값이 (0,0,0) 이라 검정 바탕이 되었고,
+    검정 바탕에 노란 "플러스" 를 OCR 이 조각내 버렸다. 흰 바탕에 얹으니 "국민안전 플러스" 를 바른 순서로 읽었다.
+    """
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        white.alpha_composite(rgba)
+        return white.convert("RGB")
+    return im.convert("RGB")
+
+
 def _from_image(file_path: Path, storage: DocStorage) -> dict:
     """이미지 파일 → 1페이지. 깨진 파일은 여기서 걸러낸다."""
     try:
         with Image.open(file_path) as img:
             img.load()  # 실제로 픽셀을 끝까지 읽어 본다. open 만 하면 파일 앞부분만 보고 성공해서, 뒤가 잘린 파일을 못 걸러낸다
             # 휴대폰 사진은 "회전 정보(EXIF)"만 붙어 있고 픽셀은 누워 있는 경우가 많다. 실제로 돌려서 저장해야 좌표가 맞는다
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = flatten_on_white(ImageOps.exif_transpose(img))  # 투명 PNG 는 흰 바탕에 (검정이 되지 않게)
             img.save(storage.page_image(1))
             width, height = img.size
     except (OSError, ValueError, Image.DecompressionBombError) as e:
