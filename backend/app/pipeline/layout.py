@@ -706,7 +706,26 @@ def split_chart_infographics(engines, page_rgb: np.ndarray, blocks: list[dict], 
                     continue
                 out.append({"type": "text", "label": "chart_text", "score": None, "bbox": page_box(g),
                             "source": b["source"], "split_from": b["bbox"]})
-    return out
+    # Layout inference can label a pie chart as text on some CPU backends. Recover
+    # only compact, roughly square OCR blocks and promote them when the pie parser
+    # can build a complete table; ordinary prose remains a text block.
+    recovered = []
+    for b in out:
+        if b.get("type") == "text" and b.get("source") == "ocr" and b.get("label") != "chart_text":
+            x1, y1, x2, y2 = b["bbox"]
+            bw, bh = x2 - x1, y2 - y1
+            if min(bw, bh) >= 100 and 0.65 <= bw / bh <= 1.55:
+                x0, y0 = max(0, int(x1)), max(0, int(y1))
+                x1i = min(page_rgb.shape[1], int(round(x2)))
+                y1i = min(page_rgb.shape[0], int(round(y2)))
+                crop = page_rgb[y0:y1i, x0:x1i]
+                pie = parse_pie(_ocr_region(engines, crop, language), threshold) if crop.size else None
+                if pie is not None:
+                    recovered.append({**b, "type": "image", "label": "chart", "chart_kind": "pie",
+                                      "chart_table": pie, "chart_recovered": "pie_ocr"})
+                    continue
+        recovered.append(b)
+    return recovered
 
 
 def drop_duplicate_tables(blocks: list[dict]) -> list[dict]:

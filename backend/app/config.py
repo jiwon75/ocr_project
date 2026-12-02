@@ -126,6 +126,10 @@ class Settings(BaseSettings):
     TEXT_REC_MODEL_EN: str = "en_PP-OCRv5_mobile_rec"
     TABLE_MODEL: str = "SLANet_plus"
     PADDLE_DISABLE_MODEL_SOURCE_CHECK: bool = True  # 시작할 때마다 모델 서버 연결을 확인하는 단계를 건너뛰어 시작을 빠르게 한다
+    PADDLE_DEVICE: str = "cpu"
+    PADDLE_ENGINE: Literal["paddle_static", "paddle", "paddle_dynamic"] = "paddle_static"
+    PADDLE_CPU_THREADS: int = 1
+    PADDLE_ENABLE_MKLDNN: bool = False
 
     # ---- 결과 합치기 ----
     MERGE_PAGE_SEPARATOR: bool = True  # DB 에 저장하는 .txt 에 페이지 구분선을 넣을지 (기본값)

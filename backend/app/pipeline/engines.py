@@ -98,25 +98,36 @@ class PaddleEngines:
         # 모델이 필요 없는 API 서버 프로세스나 가벼운 테스트에서는 불러오지 않기 위해서다
         from paddleocr import LayoutDetection, TableStructureRecognition, TextDetection, TextRecognition
 
-        self.layout_model = LayoutDetection(model_name=settings.LAYOUT_MODEL, threshold=settings.LAYOUT_THRESHOLD)
+        runtime_options = {
+            "device": settings.PADDLE_DEVICE,
+            "engine": settings.PADDLE_ENGINE,
+            "cpu_threads": settings.PADDLE_CPU_THREADS,
+            "enable_mkldnn": settings.PADDLE_ENABLE_MKLDNN,
+        }
+        self.layout_model = LayoutDetection(
+            model_name=settings.LAYOUT_MODEL, threshold=settings.LAYOUT_THRESHOLD, **runtime_options
+        )
         self.det_model = TextDetection(
             model_name=settings.TEXT_DET_MODEL,
             box_thresh=settings.TEXT_DET_BOX_THRESH,
             unclip_ratio=settings.TEXT_DET_UNCLIP_RATIO,
+            **runtime_options,
         )
         self.ko_threshold = settings.OCR_CONFIDENCE_THRESHOLD
         # 한국어/영어 모델을 둘 다 미리 불러 둔다. 요청이 왔을 때 불러오면 그 요청만 몇 초 더 느려지기 때문
         self.rec_models = {
-            "ko": TextRecognition(model_name=settings.TEXT_REC_MODEL_KO),
-            "en": TextRecognition(model_name=settings.TEXT_REC_MODEL_EN),
+            "ko": TextRecognition(model_name=settings.TEXT_REC_MODEL_KO, **runtime_options),
+            "en": TextRecognition(model_name=settings.TEXT_REC_MODEL_EN, **runtime_options),
         }
-        self.table_model = TableStructureRecognition(model_name=settings.TABLE_MODEL)
+        self.table_model = TableStructureRecognition(model_name=settings.TABLE_MODEL, **runtime_options)
         # 페이지가 실제로 옆으로 저장된 경우를 위한 별도 방향 판별기다.
         # 선택 기능이므로 모델 파일/초기화에 문제가 있어도 기존 OCR 처리는 계속 가능하게 한다.
         try:
             from paddleocr import DocImgOrientationClassification
 
-            self.orientation_model = DocImgOrientationClassification(model_name="PP-LCNet_x1_0_doc_ori")
+            self.orientation_model = DocImgOrientationClassification(
+                model_name="PP-LCNet_x1_0_doc_ori", **runtime_options
+            )
         except Exception as exc:
             self.orientation_model = None
             _LOGGER.warning("문서 방향 판별 모델을 사용할 수 없어 자동 회전을 건너뜁니다: %s: %s", type(exc).__name__, exc)
