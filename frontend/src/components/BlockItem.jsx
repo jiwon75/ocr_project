@@ -144,6 +144,9 @@ export default function BlockItem({ block, selected, onSelect, onRetry, onEdit, 
   // 표 블록은 글자(탭 구분) 대신 실제 표로 그린다. 한글 폭 때문에 탭으로는 열이 맞지 않기 때문.
   // 사용자가 고친 내용(edited_text)은 자유 글자라 그대로 글자로 보여 준다
   const showAsTable = block.type === 'table' && r?.status === 'done' && !blockEdited && r?.table?.cells?.length > 0
+  // 그림 블록에서 값 표나 "그림 속 글자"를 아래에 따로 그리는 경우. 사용자가 고친 글자는 그대로 다 보여 준다
+  const unsureLines = (r?.ocr_dropped_lines ?? []).filter((l) => l.drop_reason === 'low_confidence')
+  const showBelowOnly = block.type === 'image' && !blockEdited && Boolean(r?.chart_table || r?.ocr_text)
 
   const startEdit = (e) => {
     e.stopPropagation()
@@ -205,12 +208,20 @@ export default function BlockItem({ block, selected, onSelect, onRetry, onEdit, 
       ) : showAsTable ? (
         <TableView blockId={block.block_id} result={r} />
       ) : (
-        // 차트는 아래에 값 표를 따로 그리므로 여기서는 자리표시자(첫 줄)만 보여 준다
-        <pre className="rendered">{r?.chart_table ? block.rendered.split('\n\n')[0] : block.rendered}</pre>
+        // 차트는 아래에 값 표를, 그림은 아래에 "그림 속 글자"를 따로 그리므로 여기서는 자리표시자(첫 줄)만 보여 준다.
+        // (HWP 그림은 최종 txt 에 글자가 들어가도록 rendered 에도 ocr_text 가 붙어 있어서, 다 보여 주면 글자가 두 번 나온다)
+        <pre className="rendered">{showBelowOnly ? block.rendered.split('\n\n')[0] : block.rendered}</pre>
       )}
 
       {block.type === 'image' && r?.chart_table && <TableView blockId={block.block_id} result={{ table: r.chart_table }} />}
       {block.type === 'image' && r?.ocr_text && !r?.chart_table && <p className="sub ocr-text">그림 속 글자:{'\n'}{r.ocr_text}</p>}
+      {/* [규칙 2] 신뢰도가 낮아 그림 속 글자에서 빠진 줄도 숨기지 않고 따로 보여 준다 (잡음 조각은 빼고) */}
+      {block.type === 'image' && unsureLines.length > 0 && (
+        <p className="sub ocr-text ocr-unsure">
+          신뢰도가 낮아 빠진 글자 (원본과 비교해 확인하세요):{'\n'}
+          {unsureLines.map((l) => `${l.text} (${Math.round((l.confidence ?? 0) * 100)}%)`).join('\n')}
+        </p>
+      )}
 
       <div className="row actions">
         {!editing && !pending && r && (

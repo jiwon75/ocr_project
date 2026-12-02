@@ -185,7 +185,7 @@ def _words_with_gap_spaces(page) -> list[tuple]:
     return words
 
 
-def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float) -> list[dict]:
+def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float, grow_row_exclude: list | None = None) -> list[dict]:
     """
     디지털 PDF 페이지에서 bbox(픽셀 좌표) 안에 있는 단어를 꺼내 "줄" 목록으로 돌려준다.
     2단계에서 텍스트 레이어 페이지를 처리할 때 쓴다.
@@ -195,21 +195,68 @@ def pdf_words_in_bbox(pdf_path: Path, page_no: int, bbox_px, scale: float) -> li
 
     단어의 "가운데 점"이 bbox 안에 있을 때만 포함한다. 단어가 블록 경계에 걸쳐 있으면
     양쪽 블록에 두 번 들어가는 일을 막기 위해서다.
+
+    grow_row_exclude 를 주면(머리말·꼬리말 블록) bbox 와 같은 줄에서 바로 옆에 붙은 단어도 가져온다.
+    레이아웃 모델이 쪽번호 상자를 숫자만 덮게 좁게 잡아 양쪽 "-" 가 어느 블록에도 안 들어가고 사라졌다
+    (실제 사례: 모델 테스트5.pdf 2쪽 "- 2 -" → "- 2", 9쪽 "- 9 -" → "9"). 목록의 상자(픽셀, 다른 글 블록) 안 단어는 가져오지 않는다.
     """
     x1, y1, x2, y2 = (v / scale for v in bbox_px)
     with pymupdf.open(pdf_path) as doc:
         words = _words_with_gap_spaces(doc[page_no - 1])  # (x0, y0, x1, y1, 단어, 블록번호, 줄번호, 단어번호)
+    inside = [w for w in words if x1 <= (w[0] + w[2]) / 2 <= x2 and y1 <= (w[1] + w[3]) / 2 <= y2]
+    if grow_row_exclude is not None and inside:
+        others = [[v / scale for v in b] for b in grow_row_exclude]
+        gx1, gx2 = min(w[0] for w in inside), max(w[2] for w in inside)
+        gy1, gy2 = min(w[1] for w in inside), max(w[3] for w in inside)
+        rest = [w for w in words if w not in inside]
+        grown = True
+        while grown:
+            grown = False
+            for w in list(rest):
+                wh = max(w[3] - w[1], 1e-6)
+                cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+                same_row = min(w[3], gy2) - max(w[1], gy1) >= 0.6 * wh
+                near = max(gx1 - w[2], w[0] - gx2) <= 1.5 * wh
+                taken = any(o[0] <= cx <= o[2] and o[1] <= cy <= o[3] for o in others)
+                if same_row and near and not taken:
+                    inside.append(w)
+                    rest.remove(w)
+                    gx1, gx2 = min(gx1, w[0]), max(gx2, w[2])
+                    grown = True
     lines: dict[tuple, list] = {}
-    for wx0, wy0, wx1, wy1, word, block_no, line_no, word_no in words:
-        cx, cy = (wx0 + wx1) / 2, (wy0 + wy1) / 2
-        if x1 <= cx <= x2 and y1 <= cy <= y2:
-            lines.setdefault((block_no, line_no), []).append((word_no, wx0, wy0, wx1, wy1, word))
+    for wx0, wy0, wx1, wy1, word, block_no, line_no, word_no in inside:
+        lines.setdefault((block_no, line_no), []).append((word_no, wx0, wy0, wx1, wy1, word))
+    groups = [sorted(lines[k]) for k in sorted(lines, key=lambda k: (min(w[2] for w in lines[k]), min(w[1] for w in lines[k])))]
+    groups = _merge_interleaved_lines(groups)
     result = []
-    for key in sorted(lines, key=lambda k: (min(w[2] for w in lines[k]), min(w[1] for w in lines[k]))):
-        ws = sorted(lines[key])
+    for ws in groups:
         box = [min(w[1] for w in ws) * scale, min(w[2] for w in ws) * scale, max(w[3] for w in ws) * scale, max(w[4] for w in ws) * scale]
         result.append({"text": " ".join(w[5] for w in ws), "confidence": None, "box": [round(v, 1) for v in box]})
     return result
+
+
+def _merge_interleaved_lines(groups: list[list[tuple]]) -> list[list[tuple]]:
+    """
+    PDF 안에서 따로 저장된 두 줄이 화면에서는 같은 높이에 서로 끼어 있으면(가로 범위가 겹치면) 한 줄로 합치고
+    단어를 왼→오른쪽으로 다시 놓는다. 단어 = (단어번호, x0, y0, x1, y1, 글자)
+    (실제 사례: 모델 테스트5.pdf 10쪽 꼬리말 "- 10 -" — 양쪽 "-" 두 개가 한 줄, "10" 이 다른 줄로 저장돼 "- - 10" 으로 나왔다)
+    같은 높이라도 가로로 떨어져 있는 줄(나란한 두 단)은 합치지 않는다.
+    """
+    out: list[list[tuple]] = []
+    for ws in groups:
+        y0, y1 = min(w[2] for w in ws), max(w[4] for w in ws)
+        x0, x1 = min(w[1] for w in ws), max(w[3] for w in ws)
+        for prev in out:
+            py0, py1 = min(w[2] for w in prev), max(w[4] for w in prev)
+            px0, px1 = min(w[1] for w in prev), max(w[3] for w in prev)
+            same_row = min(y1, py1) - max(y0, py0) >= 0.6 * min(y1 - y0, py1 - py0)
+            interleaved = min(x1, px1) - max(x0, px0) > 0
+            if same_row and interleaved:
+                prev[:] = sorted(prev + ws, key=lambda w: w[1])
+                break
+        else:
+            out.append(list(ws))
+    return out
 
 
 def pdf_image_rects(pdf_path: Path, page_no: int, scale: float) -> list[list[float]]:

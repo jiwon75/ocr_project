@@ -92,9 +92,25 @@ def crop_block(ctx: ProcessContext, block: dict) -> tuple[np.ndarray, tuple[floa
     page = ctx.page_rgb(block["page"])
     h, w = page.shape[:2]
     pad = ctx.settings.CROP_PADDING_PX
-    x1, y1, x2, y2 = block["bbox"]
-    x1, y1 = max(0, int(x1) - pad), max(0, int(y1) - pad)
-    x2, y2 = min(w, int(round(x2)) + pad), min(h, int(round(y2)) + pad)
+    bx1, by1, bx2, by2 = block["bbox"]
+    x1, y1 = max(0, int(bx1) - pad), max(0, int(by1) - pad)
+    x2, y2 = min(w, int(round(bx2)) + pad), min(h, int(round(by2)) + pad)
+    if block.get("split_from"):
+        # 한 블록에서 나뉜 이웃 조각(붙어 있던 표·그림)과는 사이가 여백보다 좁을 수 있다. 여백이 이웃 쪽으로 넘어가면
+        # 이웃 표의 테두리 선이 들어와 빈 행이 생겼다 (모델 테스트5.pdf p8-b048 가운데 표: 표 사이 띠 10px < 여백 12px).
+        # 그래서 이웃과의 가운데까지만 여백을 둔다
+        for o in ctx.structure.get("blocks", []):
+            if o is block or o.get("split_from") != block["split_from"] or o.get("page") != block.get("page"):
+                continue
+            ox1, oy1, ox2, oy2 = o["bbox"]
+            if oy2 <= by1:
+                y1 = max(y1, int((oy2 + by1) / 2))
+            elif oy1 >= by2:
+                y2 = min(y2, int(round((by2 + oy1) / 2)))
+            elif ox2 <= bx1:
+                x1 = max(x1, int((ox2 + bx1) / 2))
+            elif ox1 >= bx2:
+                x2 = min(x2, int(round((bx2 + ox1) / 2)))
     crop = page[y1:y2, x1:x2]
     Image.fromarray(crop).save(ctx.storage.block_image(block["block_id"]))
     return crop, (float(x1), float(y1))
@@ -405,7 +421,7 @@ def read_either_way(ctx, images: list[np.ndarray]) -> list[dict]:
     again = ctx.engines.recognize([np.ascontiguousarray(np.rot90(images[i], k)) for i, k in jobs], ctx.language)
     recs = list(recs)
     for (i, k), r in zip(jobs, again):
-        if k != 2 and len(_MEANINGFUL_RE.findall(r.get("text") or "")) < 2:
+        if k != 2 and meaningful_chars(r.get("text")) < 2:
             continue  # 세워 읽은 결과가 한 글자면 믿지 않는다 (큰 글자 "더" 를 세워 읽어 "E"(0.89)가 나왔다)
         if (r.get("text") or "").strip() and (r.get("confidence") or 0) > (recs[i].get("confidence") or 0):
             recs[i] = {**r, "flipped": True} if k == 2 else {**r, "rotated": k * 90}
@@ -517,9 +533,6 @@ def drop_duplicate_lines(lines: list[dict]) -> list[dict]:
     return [l for k, l in enumerate(lines) if k not in drop]
 
 
-_MEANINGFUL_CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
-
-
 def read_lines(ctx: ProcessContext, block: dict, crop: np.ndarray, offset: tuple[float, float]) -> tuple[list[dict], str]:
     """
     블록의 글자 줄을 얻는다.
@@ -530,10 +543,15 @@ def read_lines(ctx: ProcessContext, block: dict, crop: np.ndarray, offset: tuple
     """
     if block.get("source") == "text-layer" and ctx.pdf_path is not None:
         info = ctx.page_info(block["page"])
-        lines = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"])
+        grow = None
+        if block.get("type") in ("header", "footer"):
+            # 쪽번호 상자가 숫자만 덮게 좁으면 같은 줄 옆 글자("- 9 -" 의 "-")까지 가져온다. 다른 글·표 블록의 글자는 빼고
+            grow = [b["bbox"] for b in ctx.structure["blocks"]
+                    if b["page"] == block["page"] and b["block_id"] != block["block_id"] and b.get("bbox") and b["type"] != "image"]
+        lines = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"], grow_row_exclude=grow)
         # 문장부호만 있으면(그림 뒤에 남은 "," 한 글자 등) 글자가 없는 것으로 보고 OCR 로 읽는다
         # (실제 사례: SQLD 요약노트 3쪽 그림으로 된 표가 "," 하나 때문에 OCR 을 건너뛰어 칸이 모두 비었다)
-        if any(_MEANINGFUL_CHAR_RE.search(l["text"]) for l in lines):
+        if any(meaningful_chars(l["text"]) for l in lines):
             ox, oy = offset
             for l in lines:
                 x1, y1, x2, y2 = l["box"]
@@ -597,15 +615,152 @@ def join_lines(lines: list[dict]) -> str:
     return "\n".join(" ".join(t for t in parts if t) for _, parts in sorted(rows.items())).strip()
 
 
-_MEANINGFUL_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
+# ---------- 잡음 조각 거르기 (PDF·이미지·HWP 그림 공통) ----------
+# 그림·무늬·아이콘을 글자로 잘못 읽은 조각을 가려낸다. 예전에는 text.py·table.py·image.py·common.py 에
+# 비슷한 기준과 정규식이 따로 있어서 한 곳만 고치면 다른 형식에는 반영되지 않았다. 여기 한 곳에서만 고친다.
+# [규칙 2] 여기 함수들은 "잡음인지" 판단만 한다. 버린 줄은 부르는 쪽에서 결과 JSON(dropped_lines 등)에 남긴다.
+
+# 의미 있는 글자: 숫자·영문·한글(완성형 + 낱자모 "ㅇ", "ㅁ" 같은 글머리표)
+MEANINGFUL_CHAR_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3\u3131-\u318e]")
 
 
-def _is_noise_piece(text: str) -> bool:
-    """한글·숫자 없이 기호나 영문 1~2글자뿐인 조각인지."""
+def meaningful_chars(text: str | None) -> int:
+    """글 속 의미 있는 글자(숫자·영문·한글) 개수. 기호·공백은 세지 않는다."""
+    return len(MEANINGFUL_CHAR_RE.findall(text or ""))
+
+
+def is_noise_piece(text: str) -> bool:
+    """한글·숫자 없이 기호나 영문 1~2글자뿐인 조각인지 ("°", "C"). 블록 신뢰도 계산에서 뺄 때 쓴다."""
     t = re.sub(r"\s", "", text or "")
     if re.search(r"[0-9\uac00-\ud7a3\u3131-\u318e]", t):
         return False
-    return len(_MEANINGFUL_RE.findall(t)) <= 2 and len(t) <= 3
+    return meaningful_chars(t) <= 2 and len(t) <= 3
+
+
+def is_mark_chunk(text: str) -> bool:
+    """점·네모 같은 표시를 글자로 잘못 읽은 조각: 한글·숫자가 없고 영문 1글자 이하 ("C", "¤", "•"). 그래프 범례·항목 이름에서 쓴다."""
+    return not re.search(r"[가-힣]", text) and len(re.findall(r"[A-Za-z]", text)) <= 1 and not re.search(r"\d", text)
+
+
+def is_photo_noise(line: dict, min_chars: int, min_confidence: float) -> bool:
+    """사진 위에서 다시 찾은 글자 블록의 잡음 조각인지: 글자가 없거나, 짧으면서(min_chars 미만) 신뢰도도 낮은 조각"""
+    n = meaningful_chars(line.get("text"))
+    conf = line.get("confidence")
+    return n == 0 or (n < min_chars and conf is not None and conf < min_confidence)
+
+
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _inside_ratio(a: list[float], b: list[float]) -> float:
+    """상자 a 의 넓이 중 상자 b 안에 들어가는 비율"""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    area = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    return max(0.0, w) * max(0.0, h) / area
+
+
+def drop_inner_fragments(lines: list[dict], max_chars: int = 6) -> tuple[list[dict], list[dict]]:
+    """
+    더 긴 다른 줄의 상자 안에 거의(80% 이상) 들어가는 짧은 영문·숫자 조각을 뺀다. 돌려주는 값: (남길 줄, 버린 줄)
+    큰 굵은 글자의 획 일부가 따로 검출되어 한 번 더 읽힌 것이다
+    (실제 사례: 취학통지 HWP 그림 p1-b037 — "안전한" 의 아래 획 ㄴ 들이 "LLL"(0.98)로 따로 읽혀 문장 끝에 붙었다).
+    """
+    keep, drop = [], []
+    for l in lines:
+        t = (l.get("text") or "").strip()
+        inner = (t and not _HANGUL_RE.search(t) and len(t) <= max_chars
+                 and any(o is not l and len((o.get("text") or "").strip()) > len(t) and _inside_ratio(l["box"], o["box"]) >= 0.8
+                         for o in lines))
+        (drop if inner else keep).append(l)
+    return keep, drop
+
+
+def recheck_short_pieces(ctx: ProcessContext, img: np.ndarray, lines: list[dict], min_confidence: float,
+                         max_chars: int = 12) -> tuple[list[dict], list[dict]]:
+    """
+    한글 없는 짧은 조각(영문·숫자)을 그 자리만 2배로 키워 한 번 더 읽어 본다. 돌려주는 값: (남길 줄, 버린 줄)
+      - 같게 읽히면 그대로 둔다 (진짜 글자는 다시 읽어도 같다: "Q01", "www.gov.kr", "PEN")
+      - 다르게 읽히고 다시 읽은 신뢰도도 min_confidence 보다 낮으면 그림 무늬를 글자로 본 것으로 보고 뺀다
+        (실제 사례: 취학통지 HWP 그림 p1-b037 — 달력 스프링 고리가 "111111110111"(0.83), 다시 읽으니 "IIIII"(0.48))
+      - 다시 읽은 것이 한글이고 신뢰도가 기준 이상이면서 처음보다 높으면 그것으로 바꾼다
+        (실제 사례: p1-b036 작은 글자 "기준" 이 "DIE"(0.91) 로 읽혔다. 키워 읽으니 "기준"(0.92))
+    [규칙 3] 새 글자를 지어내지 않는다. 같은 OCR 이 같은 자리를 다시 읽은 결과만 쓴다.
+    """
+    h, w = img.shape[:2]
+    picks, crops = [], []
+    for i, l in enumerate(lines):
+        t = (l.get("text") or "").strip()
+        if _HANGUL_RE.search(t) or not 2 <= meaningful_chars(t) <= max_chars:
+            continue
+        x1, y1, x2, y2 = (int(round(v)) for v in l["box"])
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            continue
+        piece = img[y1:y2, x1:x2]
+        crops.append(np.ascontiguousarray(np.asarray(Image.fromarray(piece).resize((piece.shape[1] * 2, piece.shape[0] * 2), Image.LANCZOS))))
+        picks.append(i)
+    if not picks:
+        return lines, []
+    again = ctx.engines.recognize(crops, ctx.language)
+    out, drop = list(lines), []
+    for i, r in zip(picks, again):
+        l = lines[i]
+        old, new = re.sub(r"\s", "", l["text"]).lower(), re.sub(r"\s", "", r.get("text") or "").lower()
+        conf = r.get("confidence") or 0
+        if new == old:
+            continue
+        if _HANGUL_RE.search(new) and conf >= min_confidence and conf > (l.get("confidence") or 0):
+            out[i] = {**l, "text": r["text"].strip(), "confidence": conf, "lang": r.get("lang", l.get("lang")),
+                      "reread": "recheck", "first_text": l["text"], "first_confidence": l.get("confidence")}
+        elif conf < min_confidence:
+            out[i] = None
+            drop.append({**l, "recheck_text": r.get("text"), "recheck_confidence": conf})
+    return [l for l in out if l is not None], drop
+
+
+SHORT_PIECE_MAX_CHARS = 2  # 한글 없이 이 글자 수 이하인 조각("88", "87")은 그림 무늬일 때가 많다
+
+
+def _short_latin_piece(text: str) -> bool:
+    """한글이 없고 의미 있는 글자가 SHORT_PIECE_MAX_CHARS 이하인 조각 ("88", "X0")"""
+    return not _HANGUL_RE.search(text or "") and meaningful_chars(text) <= SHORT_PIECE_MAX_CHARS
+
+
+def filter_noise_lines(lines: list[dict], min_chars: int, min_confidence: float, keep_short: bool = False,
+                       short_piece_confidence: float | None = None) -> tuple[list[dict], list[dict]]:
+    """
+    그림 속 글자에서 잡음 조각을 걸러낸다. 돌려주는 값: (남길 줄, 버린 줄)
+    (실제 사례: 'TR 심화 STORM-FIT 완전 정복.pdf' 4쪽 p4-b002 사진에서 땋은 머리·후드 끈이 글자로 검출되어
+     "- 1 S V 8 NIKE STORM-FIT SWIFT" 로 나왔다. 실제 글자는 "NIKE STORM-FIT SWIFT" 뿐)
+      - 글자(한글·영문·숫자)가 min_chars 개보다 적은 조각: "-", "S", "8" 같은 한 글자 조각 (keep_short 면 이 기준은 안 씀)
+      - 신뢰도가 min_confidence 보다 낮은 조각
+    [규칙 2] 버린 줄도 지우지 않고 부르는 쪽이 결과 JSON 에 남긴다.
+    """
+    kept, dropped = [], []
+    for l in lines:
+        n = meaningful_chars(l.get("text"))
+        conf = l.get("confidence")
+        too_short = not keep_short and min_chars > 0 and n < min_chars
+        too_unsure = min_confidence > 0 and conf is not None and conf < min_confidence
+        short_piece = not keep_short and _short_latin_piece(l.get("text"))
+        if n == 0 or too_short:
+            dropped.append({**l, "drop_reason": "short_fragment"})
+        elif too_unsure and short_piece:
+            # 신뢰도 낮은 짧은 숫자·영문 조각은 그림 무늬일 때가 많아 "확인 필요" 에도 보여 주지 않는다 (결과 JSON 에는 남는다)
+            dropped.append({**l, "drop_reason": "short_fragment"})
+        elif too_unsure:
+            # 글자 수는 충분한데 신뢰도만 낮은 줄: 잡음이 아니라 흐린 진짜 글자일 수 있어 화면에 따로 보여 준다 [규칙 2]
+            # (실제 사례: 오류 리스트 27행 촬영 공문 — 표 머리줄 "센터명"(0.48), 맨 아래 "붙임 1. …끝."(0.77) 이 표시 없이 빠졌다)
+            dropped.append({**l, "drop_reason": "low_confidence"})
+        elif short_piece and short_piece_confidence is not None and conf is not None and conf < short_piece_confidence:
+            # 짧은 숫자·영문 조각은 더 확실해야 본문에 넣는다. 아니면 지우지 않고 "확인 필요" 로 보여 준다 [규칙 2]
+            # (실제 사례: 오류 리스트 15행 취학통지 HWP 그림 — 아이들 운동화가 "88"(0.86) 로 읽혔다.
+            #  키워 다시 읽어도 "88"(0.96), 획 진하기도 글자와 같아 그림만으로는 진짜 숫자와 구분할 수 없다)
+            dropped.append({**l, "drop_reason": "low_confidence"})
+        else:
+            kept.append(l)
+    return kept, dropped
 
 
 def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
@@ -624,7 +779,7 @@ def aggregate_confidence(lines: list[dict], mode: str) -> float | None:
         # 그림·무늬를 글자로 잡은 잡음이라 블록 전체를 실패로 만들 근거가 못 된다
         # (실제 사례: 라면 포장지 표시사항 5줄을 0.85~1.0 으로 읽었는데 사이에 낀 "°"(0.27) 때문에 블록 전체가 실패했다).
         # 숫자가 든 조각은 값일 수 있어 그대로 센다. 글자는 지우지 않고 결과에 남는다 ([규칙 2])
-        real = [l for l in nonempty if not _is_noise_piece(l["text"])]
+        real = [l for l in nonempty if not is_noise_piece(l["text"])]
         return round(min(l["confidence"] for l in (real or nonempty)), 4)
     total = sum(len(l["text"]) for l in scored)
     if total == 0:
@@ -650,3 +805,128 @@ def judge_text(text: str | None, confidence: float | None, threshold: float) -> 
 def read_source(ctx: ProcessContext, block: dict) -> dict:
     """HWP 파싱 원문(source/{block_id}.json)을 읽는다."""
     return read_json(ctx.storage.block_source(block["block_id"])) or {}
+
+
+# ---------- 잘 안 읽힌 글자 다시 읽기 (글 블록·그림 블록 공통) ----------
+# 예전에는 text.py 에만 있어서 글 블록만 다시 읽었고, 그림 블록(HWP 그림, PDF·PNG·JPG 의 그림 영역)은 OCR 을 한 번만 했다.
+# (실제 사례: 오류 리스트 — HWP 보도자료 로고 "교육부" 가 "교육" 으로, "대체불가 대한민국"·"정책브리핑" 로고는 글자가 아예 안 나왔다)
+
+def ocr_upscaled(ctx: ProcessContext, img: np.ndarray, k: int) -> list[dict]:
+    """그림을 k 배로 키워 읽고, 줄 좌표는 원래 그림 기준으로 되돌려 준다."""
+    big = np.asarray(Image.fromarray(img).resize((img.shape[1] * k, img.shape[0] * k), Image.LANCZOS))
+    out = ocr_lines(ctx, big)
+    for l in out:
+        for key in ("box", "sort_box"):
+            if l.get(key):
+                l[key] = [round(v / k, 1) for v in l[key]]
+    return out
+
+
+MISSED_BAND_MIN_PX = 10  # 이보다 얇은 잉크 띠(표 선·밑줄)는 글자 줄로 보지 않는다
+MISSED_BAND_INK_DIFF = 60  # 배경색과 이만큼 이상 다르면 "잉크"(글자·선)로 본다
+MISSED_BAND_CANVAS_PAD = 24
+MISSED_BAND_MAX_INK = 0.5
+
+
+def _ink_bands(crop: np.ndarray, covered: list[tuple[float, float]], min_h: float) -> list[tuple[int, int]]:
+    """글자 상자가 하나도 걸치지 않은 가로 잉크 띠(위·아래 y) 목록. 배경색 = 테두리 픽셀 중앙값."""
+    c = crop.astype(np.int16)
+    border = np.concatenate([c[0], c[-1], c[:, 0], c[:, -1]])
+    bg = np.median(border, axis=0)
+    ink = np.abs(c - bg).max(axis=2) > MISSED_BAND_INK_DIFF
+    rows = ink.sum(axis=1) >= 3
+    for y1, y2 in covered:
+        rows[max(0, int(y1)):int(round(y2)) + 1] = False
+    bands, start, gap = [], None, 0
+    for y, r in enumerate(list(rows) + [False] * 3):
+        if r:
+            start = y if start is None else start
+            gap = 0
+        elif start is not None:
+            gap += 1
+            if gap > 2:  # 2픽셀까지 끊긴 것은 같은 띠
+                bands.append((start, y - gap + 1))
+                start, gap = None, 0
+    # 잉크가 띠의 절반 넘게 차 있으면 글자가 아니라 색칠된 상자·그림이다
+    return [(a, b) for a, b in bands if b - a >= min_h and ink[a:b].mean() < MISSED_BAND_MAX_INK]
+
+
+def reread_missed_bands(ctx: ProcessContext, crop: np.ndarray, lines: list[dict], inside_y: tuple[float, float],
+                        max_bands: int | None = None) -> list[dict]:
+    """
+    블록 안에 글자 같은 잉크가 있는데 검출 상자가 하나도 없는 가로 띠를 잘라서 다시 읽는다. 돌려주는 값: 새로 읽은 줄
+    (실제 사례: SQLD 요약노트 2쪽 머리말 "꿈꾸는 / 라이언" — 칸마다 한 글자씩 들어간 꾸밈 글자라 블록 전체로는
+     윗줄 "꿈꾸는" 만 검출되고 아랫줄 "라이언" 은 아예 검출되지 않았다. 같은 글자가 1쪽에서는 페이지 전체 검출로 잡혔다)
+    띠 하나만 배경색 여백을 두른 그림으로 만들어 읽고, 안 되면 2배로 키워 한 번 더 읽는다.
+    [규칙 2] 신뢰도 기준을 넘고 글자(한글·영문·숫자)가 있는 줄만 받는다 — 표 선·아이콘이 잡음 글자로 들어오지 않게.
+    """
+    from PIL import Image
+
+    heights = sorted(l["box"][3] - l["box"][1] for l in lines)
+    min_h = max(MISSED_BAND_MIN_PX, 0.5 * heights[len(heights) // 2]) if heights else MISSED_BAND_MIN_PX
+    covered = [(l["box"][1], l["box"][3]) for l in lines]
+    threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
+    found = []
+    bands = [(y1, y2) for y1, y2 in _ink_bands(crop, covered, min_h)
+             if inside_y[0] <= (y1 + y2) / 2 <= inside_y[1]]  # 자를 때 둔 여백(옆 블록 글자)에 걸린 띠는 이 블록 글자가 아니다
+    if max_bands is not None:
+        bands = bands[:max_bands]  # 그림 블록: 띠가 많으면(사진 무늬) 위에서부터 이만큼만
+    for y1, y2 in bands:
+        band = crop[y1:y2]
+        bg = np.median(np.concatenate([band[0], band[-1], band[:, 0], band[:, -1]]), axis=0).astype(np.uint8)
+        pad = MISSED_BAND_CANVAS_PAD
+        canvas = np.empty((band.shape[0] + 2 * pad, band.shape[1] + 2 * pad, 3), np.uint8)
+        canvas[:] = bg
+        canvas[pad:pad + band.shape[0], pad:pad + band.shape[1]] = band
+        for k in (1, 2):
+            img = canvas if k == 1 else np.asarray(Image.fromarray(canvas).resize((canvas.shape[1] * k, canvas.shape[0] * k), Image.LANCZOS))
+            known = {l["text"].strip() for l in lines + found}
+            got = [l for l in ocr_lines(ctx, img)
+                   if meaningful_chars(l["text"]) and l["text"].strip() not in known
+                   and (l.get("confidence") is None or l["confidence"] >= threshold)]
+            if got:
+                for l in got:
+                    bx1, by1, bx2, by2 = l["box"]
+                    l["box"] = [round(bx1 / k - pad, 1), round(by1 / k - pad + y1, 1), round(bx2 / k - pad, 1), round(by2 / k - pad + y1, 1)]
+                    l["reread"] = "missed_band"
+                found += got
+                break
+    return found
+
+
+SPLIT_WORD_MAX_CHARS = 2  # 이 글자 수 이하인 조각이 옆 조각과 바짝 붙어 있으면 한 낱말이 쪼개진 것으로 의심한다
+SPLIT_WORD_MAX_GAP = 0.3  # 두 조각 사이 빈칸이 줄 높이의 이 비율보다 좁을 때만
+
+
+def rejoin_split_words(ctx: ProcessContext, crop: np.ndarray, lines: list[dict]) -> list[dict]:
+    """
+    같은 행에서 바짝 붙은 두 조각 중 하나가 한두 글자뿐이면, 두 조각을 합친 영역을 다시 읽는다.
+    다시 읽은 글자가 더 많고 신뢰도가 기준 이상일 때만 두 조각을 그 결과 하나로 바꾼다.
+    (실제 사례: 나이키 PDF 1쪽 표지 "Styling Her" — 로고(스우시)가 "ty" 위를 덮어 검출이 "S" 와 "ling" 으로 쪼갰다.
+     합친 영역을 읽으니 "Styling"(0.99))
+    """
+    threshold = ctx.settings.OCR_CONFIDENCE_THRESHOLD
+    h, w = crop.shape[:2]
+    pad = ctx.settings.CROP_PADDING_PX // 2
+
+    def chars(l):
+        return meaningful_chars(l.get("text"))
+
+    out = list(lines)
+    i = 0
+    while i < len(out) - 1:
+        a, b = out[i], out[i + 1]
+        same_row = a.get("row") is not None and a.get("row") == b.get("row")
+        ha, hb = a["box"][3] - a["box"][1], b["box"][3] - b["box"][1]
+        gap = b["box"][0] - a["box"][2]
+        if (same_row and min(chars(a), chars(b)) >= 1 and min(chars(a), chars(b)) <= SPLIT_WORD_MAX_CHARS
+                and 0.6 <= ha / max(hb, 1) <= 1 / 0.6 and gap < SPLIT_WORD_MAX_GAP * min(ha, hb)):
+            x1, y1 = int(max(0, min(a["box"][0], b["box"][0]) - pad)), int(max(0, min(a["box"][1], b["box"][1]) - pad))
+            x2, y2 = int(min(w, max(a["box"][2], b["box"][2]) + pad)), int(min(h, max(a["box"][3], b["box"][3]) + pad))
+            rec = ctx.engines.recognize([crop[y1:y2, x1:x2]], ctx.language)[0]
+            merged = clean_line({**rec, "box": [x1, y1, x2, y2], "row": a.get("row"), "reread": "split_word"})
+            if chars(merged) > max(chars(a), chars(b)) and (merged.get("confidence") or 0) >= threshold:
+                out[i:i + 2] = [merged]
+                continue  # 합친 조각이 다음 조각과도 이어질 수 있다
+        i += 1
+    return out
