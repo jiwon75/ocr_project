@@ -126,7 +126,7 @@ class PaddleEngines:
             from paddleocr import DocImgOrientationClassification
 
             self.orientation_model = DocImgOrientationClassification(
-                model_name="PP-LCNet_x1_0_doc_ori", **runtime_options
+                model_name=settings.DOC_ORIENTATION_MODEL, **runtime_options
             )
         except Exception as exc:
             self.orientation_model = None
