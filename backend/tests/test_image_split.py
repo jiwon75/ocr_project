@@ -452,3 +452,31 @@ def test_uncertain_short_pieces_go_to_check_list():
     assert reasons == {"88": "low_confidence", "87": "short_fragment", "센터명": "low_confidence"}
     # 기준을 안 주면(글 블록 등) 예전처럼 "88"(0.86) 도 본문에 남는다
     assert "88" in [l["text"] for l in filter_noise_lines(lines, 2, 0.8)[0]]
+
+
+def test_picture_text_reads_box_by_box():
+    """모델 테스트5.pdf ERD 그림: 왼쪽 상자 "카드 / 카드번호" 와 오른쪽 상자 "결제 / 카드 결제 / 카드번호 (PK, FK)".
+    예전에는 같은 높이 글자가 한 줄로 붙어 "카드 결제 / 카드 결제 / 카드번호 / …" 로 섞였다 (5줄이라 정렬도 건너뜀).
+    상자별로 읽고, 나눌 틈이 없는 그림(겹친 큰·작은 글자 배너)은 원래 순서를 그대로 둔다.
+    한 줄에 짝지은 항목("제도샤프0.5mm  4,500", 틈이 줄 두께의 약 2배)은 한 줄로 둔다."""
+    from app.pipeline.processors.common import join_lines, sort_lines
+    from app.pipeline.processors.image import _sort_image_reading_order
+
+    def L(t, x1, y1, x2, y2):
+        return {"text": t, "confidence": 1.0, "box": [x1, y1, x2, y2]}
+
+    erd = sort_lines([L("카드", 40, 0, 90, 20), L("결제", 500, 0, 550, 20), L("카드번호", 30, 40, 110, 60),
+                      L("카드 결제", 480, 30, 580, 50), L("카드번호 (PK, FK)", 470, 60, 600, 80)])
+    assert join_lines(_sort_image_reading_order(erd)) == "카드\n카드번호\n결제\n카드 결제\n카드번호 (PK, FK)"
+
+    banner = [{**L("내삶을", 86, 32, 241, 86), "row": 0}, {**L("지키는 정부", 228, 26, 475, 92), "row": 0},
+              {**L("국민안전", 44, 83, 507, 218), "row": 1}, {**L("플러스", 482, 14, 1029, 218), "row": 1}]
+    assert join_lines(_sort_image_reading_order(banner)) == "내삶을 지키는 정부\n국민안전 플러스"
+
+    # 한 줄에 짝지은 항목(틈이 줄 두께의 약 2배)은 한 줄로, 아주 멀리(4배 넘게) 떨어진 도형 글자는 다른 줄로
+    pairs = [{**L("제도샤프0.5mm", 51, 343, 269, 394), "row": 0}, {**L("4,500", 366, 338, 449, 382), "row": 0},
+             {**L("대표성", 600, 340, 680, 390), "row": 0}, {**L("존재성", 1200, 340, 1280, 390), "row": 0}]
+    from app.pipeline.processors import image as image_mod
+    assert image_mod.FAR_PIECE_GAP == 4
+    out = join_lines(_sort_image_reading_order(pairs + [{**L("아래 줄", 0, 500, 1300, 550), "row": 1}]))
+    assert out.split("\n")[:3] == ["제도샤프0.5mm 4,500 대표성", "존재성", "아래 줄"]
