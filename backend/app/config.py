@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     TEXT_REC_MODEL_KO: str = "korean_PP-OCRv5_mobile_rec"
     TEXT_REC_MODEL_EN: str = "en_PP-OCRv5_mobile_rec"
     TABLE_MODEL: str = "SLANet_plus"
+    DOC_ORIENTATION_MODEL: str = "PP-LCNet_x1_0_doc_ori"
     PADDLE_DISABLE_MODEL_SOURCE_CHECK: bool = True  # 시작할 때마다 모델 서버 연결을 확인하는 단계를 건너뛰어 시작을 빠르게 한다
     PADDLE_DEVICE: str = "cpu"
     PADDLE_ENGINE: Literal["paddle_static", "paddle", "paddle_dynamic"] = "paddle_static"
