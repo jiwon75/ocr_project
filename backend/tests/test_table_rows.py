@@ -121,28 +121,32 @@ def test_big_table_chunks_repeat_header():
     assert body == ["\t".join(r) for r in rows[1:]]  # 줄이 빠지거나 겹치지 않는다
 
 
-# ---------------- 저장 (파일 + DB) · API ----------------
+# ---------------- 저장 (파일) · API ----------------
 
 
-def test_records_saved_to_file_and_db(tmp_path, run_doc, settings):
+def test_records_saved_to_file_not_db(tmp_path, run_doc, settings):
+    """표 줄 기록은 output/table_rows.json 파일로만 남긴다. DB table_rows 테이블은 쓰는 기능이 없어 뺐다."""
+    import sqlite3
+
     _, file_id, st, _ = run_doc(samples.make_digital_pdf(tmp_path / "d.pdf", pages=1), "pdf", FakeEngines())
     saved = read_json(st.table_rows_json)
-    rows = db.get_table_rows(settings.DB_PATH, file_id)
-    assert saved["count"] == len(rows)
-    assert [r["data"] for r in rows] == [r["values"] for r in saved["records"]]
+    assert saved["count"] == len(saved["records"])
+    with sqlite3.connect(settings.DB_PATH) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "table_rows" not in names
 
 
-def test_save_replace_and_delete(settings):
+def test_old_table_rows_table_is_dropped(settings):
+    """예전 DB 에 남아 있던 table_rows 테이블은 서버 시작(init_db) 때 지운다 (같은 내용이 파일에 있다)."""
+    import sqlite3
+
+    settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(settings.DB_PATH) as conn:
+        conn.execute("CREATE TABLE table_rows (id INTEGER PRIMARY KEY, file_id INTEGER)")
     db.init_db(settings.DB_PATH)
-    file_id = db.insert_uploaded_file(settings.DB_PATH, "doc-1", "a.pdf", "/x/a.pdf", "pdf")
-    rec = {"record_index": 1, "block_id": "p1-b001", "page": 1, "source": "표", "row": 1, "title": None,
-           "columns": ["구분", "값"], "values": {"구분": "MBC", "값": "26.2"}, "failed_cells": 0, "text": "MBC — 값: 26.2"}
-    db.save_table_rows(settings.DB_PATH, file_id, [rec, {**rec, "record_index": 2}])
-    db.save_table_rows(settings.DB_PATH, file_id, [rec])  # 다시 저장하면 통째로 바뀐다
-    got = db.get_table_rows(settings.DB_PATH, file_id)
-    assert len(got) == 1 and got[0]["data"] == {"구분": "MBC", "값": "26.2"} and got[0]["columns"] == ["구분", "값"]
-    assert db.delete_document(settings.DB_PATH, "doc-1")
-    assert db.get_table_rows(settings.DB_PATH, file_id) == []
+    with sqlite3.connect(settings.DB_PATH) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "table_rows" not in names and {"uploaded_files", "extracted_texts", "text_chunks"} <= names
 
 
 @pytest.fixture

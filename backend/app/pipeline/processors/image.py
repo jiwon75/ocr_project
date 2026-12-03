@@ -1047,7 +1047,6 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
             lines, reread, removed = reread_image_text(ctx, 255 - crop if result.get("ocr_inverted") else crop, lines, block, offset)
             if reread:
                 result["ocr_reread"] = reread
-        lines = _sort_image_reading_order(lines)
 
     # 차트 → 표 변환은 위에서 원래 줄을 그대로 쓰고, 화면에 보여 줄 "그림 속 글자"에서만 잡음을 뺀다
     lines, dropped = filter_noise_lines(lines, ctx.settings.IMAGE_OCR_MIN_CHARS, ctx.settings.IMAGE_OCR_MIN_CONFIDENCE, keep_short=is_chart,
@@ -1057,6 +1056,10 @@ def process_image_block(ctx: ProcessContext, block: dict) -> dict:
         info = ctx.page_info(block["page"])
         stored = pdf_words_in_bbox(ctx.pdf_path, block["page"], block["bbox"], info["scale"])
         lines = merge_text_layer(lines, stored, offset)
+    if not is_chart:
+        # 칸(열) 단위 정렬은 PDF 글자 합치기 뒤에 한다. merge_text_layer 가 줄을 위→아래로 다시 정렬해서,
+        # 먼저 정렬하면 열 순서가 덮어써졌다 (모델 테스트5.pdf p9-b048 ERD: 왼쪽 상자 "고객번호" 와 오른쪽 상자 "주문번호" 가 번갈아 섞임)
+        lines = _sort_image_reading_order(lines)
 
     result.update(
         status="done",
@@ -1083,6 +1086,9 @@ def _widest_gap(spans: list[tuple[float, float]]) -> tuple[float, float] | None:
     return best
 
 
+FAR_PIECE_GAP = 4  # 같은 높이 조각 사이가 줄 두께의 이 배수보다 넓으면 다른 줄로 (그림 속 글자)
+
+
 def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
     """
     인포그래픽처럼 여러 열이 있는 그림은 행 단위가 아니라 열 단위로 읽는다 (XY-cut).
@@ -1096,7 +1102,8 @@ def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
     좌우 틈은 줄 두께의 1.5배 이상만 칸 사이로 본다 (띄어 쓴 낱말 사이 틈에서 자르지 않게).
     돌려주는 줄에는 행 번호("row")를 다시 매긴다 (같은 행 조각만 join_lines 에서 공백으로 이어지게).
     """
-    if len(lines) < 6:
+    # 줄이 아주 적으면 나눌 것이 없다. 예전 기준 6줄은 너무 커서 상자 2개짜리 ERD("카드 | 결제", 5줄)가 정렬되지 않았다
+    if len(lines) < 4:
         return lines
 
     def box(line):
@@ -1120,10 +1127,27 @@ def _sort_image_reading_order(lines: list[dict]) -> list[dict]:
         rest = [l for l in group if (box(l)[axis] + box(l)[axis + 2]) / 2 >= mid]
         return cut(first) + cut(rest)
 
+    leaves = cut(lines)
+    if len(leaves) == 1:
+        # 나눌 틈이 없으면 원래 순서·행 그대로 둔다. 다시 정렬하면 크고 작은 글자가 겹친 배너가 섞였다
+        # (취학통지 HWP p1-b001 "내삶을 지키는 정부 / 국민안전 플러스" → "국민안전 내삶을 지키는 정부 플러스")
+        leaves = [lines]
+    # 같은 높이라도 아주 멀리(줄 두께의 FAR_PIECE_GAP 배) 떨어진 조각은 다른 줄로 둔다. 한 줄로 이어 붙이면 서로 다른 도형의 글자가 섞인다
+    # (실제 사례: 모델 테스트5.pdf p7-b022 다이어그램 "대표성" 과 "존재성" 이 "대표성 존재성" 으로).
+    # 영수증의 "제도샤프0.5mm  4,500" 처럼 한 줄에 짝지은 항목(틈 = 줄 두께의 약 2배)은 그대로 한 줄에 둔다
     out: list[dict] = []
-    for leaf in cut(lines):
-        base = 1 + max((l["row"] for l in out), default=-1)
-        out += [{**l, "row": base + l["row"]} for l in leaf]
+    for leaf in leaves:
+        r = 1 + max((l["row"] for l in out), default=-1)
+        rows: dict[int, list[dict]] = {}
+        for l in leaf:
+            rows.setdefault(l.get("row", 0), []).append(l)
+        for k in sorted(rows):
+            pieces = rows[k]
+            for i, l in enumerate(pieces):
+                if i and box(l)[0] - box(pieces[i - 1])[2] > FAR_PIECE_GAP * lh:
+                    r += 1
+                out.append({**l, "row": r})
+            r += 1
     return out
 
 
