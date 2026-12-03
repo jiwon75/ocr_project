@@ -193,8 +193,11 @@ def test_rule4_limits_not_hardcoded():
             if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))
             and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)
         }
+        # 문자열 자르기 길이(text[:200])는 시간·크기 제한과 상관없는 숫자라 제외한다
+        # (PROCESS_TIMEOUT_SEC 을 200 으로 바꾸자 오류 메시지 자르기 [:200] 이 잘못 걸렸다)
+        slice_bounds = {id(b) for n in ast.walk(tree) if isinstance(n, ast.Slice) for b in (n.lower, n.upper) if b is not None}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and id(node) not in docstrings:
+            if isinstance(node, ast.Constant) and id(node) not in docstrings and id(node) not in slice_bounds:
                 if isinstance(node.value, int) and not isinstance(node.value, bool):
                     assert node.value not in banned_numbers, f"{path.name}:{node.lineno}: 숫자 {node.value}"
                 if isinstance(node.value, str):

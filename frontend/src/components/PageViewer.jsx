@@ -15,6 +15,52 @@ import { BLOCK_TYPES } from '../config'
 export default function PageViewer({ docId, pages, blocks, selectedId, onSelect, registerBox }) {
   const drawable = pages.filter((p) => p.width && p.height)
   if (drawable.length === 0) {
+    if (blocks.some((b) => b.source === 'hwp')) {
+      return (
+        <div className="hwp-preview">
+          <div className="hwp-preview-note">한글 원문 미리보기 · 문단, 표, 그림의 순서로 표시합니다</div>
+          <article className="hwp-paper">
+            {blocks.map((block) => {
+              const original = block.original
+              if (!original) return null
+              const selected = block.block_id === selectedId
+              const className = `hwp-original-block${selected ? ' selected' : ''}`
+              // PDF·이미지 화면의 상자 라벨처럼 블록 번호를 종류 색으로 단다 (오른쪽 결과와 짝 맞추기용)
+              const failed = block.status === 'failed'
+              const label = (
+                <span className="hwp-block-label" style={{ background: failed ? '#e03131' : BLOCK_TYPES[block.type]?.color ?? '#495057' }}>
+                  {block.block_id}
+                </span>
+              )
+              if (block.type === 'image') {
+                return (
+                  <div key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={className} onClick={() => onSelect(block.block_id, 'left')}>
+                    {label}
+                    {block.image_url ? <img className="hwp-original-image" src={block.image_url} alt="한글 문서에 포함된 그림" /> : <span>그림을 표시할 수 없습니다</span>}
+                  </div>
+                )
+              }
+              if (block.type === 'table' && original.table) {
+                const { n_rows: nRows, n_cols: nCols, cells } = original.table
+                const rows = Array.from({ length: nRows }, (_, row) => Array.from({ length: nCols }, (_, col) => cells.find((cell) => cell.row === row && cell.col === col)))
+                return (
+                  <div key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={className} onClick={() => onSelect(block.block_id, 'left')}>
+                    {label}
+                    <table className="hwp-original-table"><tbody>{rows.map((row, r) => <tr key={r}>{row.filter(Boolean).map((cell) => <td key={cell.col} rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined} colSpan={cell.colspan > 1 ? cell.colspan : undefined}>{cell.text ?? ''}</td>)}</tr>)}</tbody></table>
+                  </div>
+                )
+              }
+              return (
+                <p key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={`${className}${block.type === 'header' || block.type === 'footer' ? ' hwp-running-text' : ''}`} onClick={() => onSelect(block.block_id, 'left')}>
+                  {label}
+                  {original.text}
+                </p>
+              )
+            })}
+          </article>
+        </div>
+      )
+    }
     return (
       <div className="no-pages">
         이 문서(HWP/HWPX)는 원본 페이지 이미지와 위치 정보가 없어서 상자를 그릴 수 없습니다.

@@ -17,7 +17,9 @@ data/*.db
 # ---- Python ----
 __pycache__/
 *.pyc
-.venv/
+# .venv 는 iCloud 동기화에서 빼려고 .venv.nosync 로 옮기고 바로가기(.venv)만 둔다. 둘 다 무시
+.venv
+.venv.nosync/
 venv/
 .pytest_cache/
 

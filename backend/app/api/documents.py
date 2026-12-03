@@ -3,6 +3,8 @@
 문서 업로드·상태·결과 조회·블록 retry/수정 API.
 
   POST  /api/documents                              파일 1개 업로드 (+language) → doc_id. 처리는 백그라운드에서
+  GET   /api/documents?file_name=&date_from=&date_to=&page=&size=   변환 결과 게시판 목록 (파일명 LIKE, 업로드 날짜 기간)
+  GET   /api/documents/{doc_id}/text                DB 에 저장된 변환 텍스트 (게시판 상세보기)
   GET   /api/documents/{doc_id}/status              진행 상태
   GET   /api/documents/{doc_id}/structure           블록 구조 (structure.json)
   GET   /api/documents/{doc_id}/blocks              모든 블록 + 결과 (화면 그리기용)
@@ -11,26 +13,34 @@
   POST  /api/documents/{doc_id}/blocks/{block_id}/retry
   PATCH /api/documents/{doc_id}/blocks/{block_id}   사용자 수정(edited_text)
   GET   /api/documents/{doc_id}/pages/{page}/image  원본 페이지 이미지
-  GET   /api/documents/{doc_id}/result?format=txt|md&page_separator=&debug=
+  GET   /api/documents/{doc_id}/result?format=txt|md|pdf|pptx&page_separator=&debug=
+  GET   /api/documents/{doc_id}/chunks              검색·RAG 용 청크 목록 (DB text_chunks)
+  GET   /api/documents/{doc_id}/table-rows          표를 줄 단위로 나눈 기록 (output/table_rows.json)
 
 [왜 이렇게 나눴는지]
 API 함수는 "요청이 올바른지 검사하고, pipeline 의 함수를 부르고, 응답을 만드는 것"만 한다.
 실제 처리는 app/pipeline 에 있어서, 나중에 작업 큐(Celery 등)로 바꿔도 이 파일은 거의 그대로 둘 수 있다.
 """
 import io
+import shutil
 import uuid
+from datetime import date
 import zipfile
 
 import pymupdf
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 
 from app import db
+from app.assist import jobs as assist_jobs
 from app.logger import log_ctx, logger, stage_log
-from app.models.schemas import EditRequest, StatusResponse, UploadResponse
+from app.models.schemas import DeleteDocumentsRequest, EditRequest, StatusResponse, UploadResponse
 from app.pipeline import runner
 from app.pipeline.engines import LANGUAGES
-from app.pipeline.merge import load_results, merge_document, render_block
+from app.pipeline import export
+from app.pipeline.merge import clean_result, load_results, merge_document, render_block
+from app.pipeline.processors.common import join_lines
+from app.pipeline.processors.image import _sort_image_reading_order
 from app.pipeline.status import read_status, update_status
 from app.pipeline.storage import DocStorage, is_valid_block_id, is_valid_doc_id, read_json
 from app.pipeline.structure import find_block, load_structure, set_block_status
@@ -172,6 +182,106 @@ async def upload_document(
 
 
 # ---------------------------------------------------------------------
+# 변환 결과 게시판
+# ---------------------------------------------------------------------
+
+
+@router.get("")
+def list_documents(
+    request: Request,
+    file_name: str | None = Query(None, max_length=255, description="파일명 일부 (LIKE 부분 일치)"),
+    date_from: date | None = Query(None, description="업로드 날짜 시작 YYYY-MM-DD (포함)"),
+    date_to: date | None = Query(None, description="업로드 날짜 끝 YYYY-MM-DD (포함)"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+):
+    """
+    변환이 끝난 문서 목록. 날짜를 date 형식으로 받는 이유: '2026-13-01' 같은 잘못된 값은 FastAPI 가 422 로 자동 거절해 준다.
+    """
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(400, "시작 날짜가 끝 날짜보다 늦습니다.")
+    name = (file_name or "").strip() or None
+    total, items = db.search_converted(
+        request.app.state.settings.DB_PATH,
+        file_name=name,
+        date_from=date_from.isoformat() if date_from else None,
+        date_to=date_to.isoformat() if date_to else None,
+        limit=size,
+        offset=(page - 1) * size,
+    )
+    return {"total": total, "page": page, "size": size, "items": items}
+
+
+def _busy_reason(request: Request, doc_id: str) -> str | None:
+    """지금 지우면 안 되는 이유. 괜찮으면 None. 작업이 쓰고 있는 폴더를 지우면 그 작업이 오류로 끝나기 때문."""
+    if request.app.state.pool.is_busy(doc_id):
+        return "이 문서는 지금 변환 중입니다. 끝난 뒤에 삭제해 주세요."
+    if any(assist_jobs.is_running(doc_id, kind) for kind in assist_jobs.KINDS):
+        return "AI 도우미 작업이 진행 중입니다. 끝난 뒤에 삭제해 주세요."
+    return None
+
+
+def _remove(request: Request, row: dict) -> None:
+    """DB 기록(세 테이블, 한 트랜잭션) + 저장 폴더를 지운다. 로그에는 삭제했다는 기록을 남긴다."""
+    settings = request.app.state.settings
+    db.delete_document(settings.DB_PATH, row["doc_id"])
+    shutil.rmtree(DocStorage(settings.STORAGE_DIR, row["doc_id"]).root, ignore_errors=True)
+    logger.info("문서 삭제 (DB 기록 + 저장 폴더)", extra=log_ctx(row["doc_id"], row["file_name"], "delete"))
+
+
+@router.post("/delete")
+def delete_documents(request: Request, body: DeleteDocumentsRequest):
+    """
+    게시판에서 체크한 문서들을 한 번에 지운다 (목록의 [선택 삭제]). 되돌릴 수 없다.
+    문서마다 아래 DELETE /{doc_id} 와 같은 규칙으로 지우고, 지울 수 없는 문서는 건너뛰어 나머지는 계속 지운다.
+    돌려주는 값: {"deleted": [doc_id...], "skipped": [{"doc_id", "file_name", "reason"}], "not_found": [doc_id...]}
+    """
+    out = {"deleted": [], "skipped": [], "not_found": []}
+    for doc_id in dict.fromkeys(body.doc_ids):  # 같은 id 가 두 번 와도 한 번만
+        row = db.get_uploaded_file(request.app.state.settings.DB_PATH, doc_id) if is_valid_doc_id(doc_id) else None
+        if not row:
+            out["not_found"].append(doc_id)
+            continue
+        reason = _busy_reason(request, doc_id)
+        if reason:
+            out["skipped"].append({"doc_id": doc_id, "file_name": row["file_name"], "reason": reason})
+            continue
+        _remove(request, row)
+        out["deleted"].append(doc_id)
+    return out
+
+
+@router.delete("/{doc_id}", status_code=204)
+def delete_document(request: Request, doc_id: str):
+    """
+    문서를 완전히 지운다 (게시판 상세 화면의 [삭제]). 되돌릴 수 없다.
+    - DB: uploaded_files · extracted_texts · text_chunks 의 이 문서 기록
+    - 파일: storage/{doc_id}/ 폴더 전체 (원본, 페이지·블록 이미지, 블록 결과, AI 도우미 결과, 다운로드 파일)
+    - 로그(logs/app.log)는 남긴다. 언제 무엇을 처리·삭제했는지 기록이 필요하기 때문
+    처리 중(대기·변환)이거나 AI 도우미가 도는 중이면 409 로 거절한다.
+    """
+    if not is_valid_doc_id(doc_id):
+        raise HTTPException(404, "문서를 찾을 수 없습니다.")
+    row = _file_row(request, doc_id)
+    reason = _busy_reason(request, doc_id)
+    if reason:
+        raise HTTPException(409, reason)
+    _remove(request, row)
+    return Response(status_code=204)
+
+
+@router.get("/{doc_id}/text")
+def get_document_text(request: Request, doc_id: str):
+    """게시판 상세보기. 화면에서 다시 합치지 않고 DB(extracted_texts)에 저장된 결과를 그대로 돌려준다."""
+    if not is_valid_doc_id(doc_id):
+        raise HTTPException(404, "문서를 찾을 수 없습니다.")
+    row = db.get_converted(request.app.state.settings.DB_PATH, doc_id)
+    if not row:
+        raise HTTPException(404, "변환 결과가 없는 문서입니다.")
+    return row
+
+
+# ---------------------------------------------------------------------
 # 조회
 # ---------------------------------------------------------------------
 
@@ -206,8 +316,18 @@ def get_structure(request: Request, doc_id: str):
 def _block_view(request: Request, doc_id: str, storage: DocStorage, block: dict, result: dict | None) -> dict:
     """화면에 필요한 블록 정보: 구조 + 결과 + 이미지 주소 + 최종 결과에 들어갈 글자(rendered)."""
     image = storage.block_image(block["block_id"])
+    # HWP/HWPX 는 페이지 이미지 대신 파싱한 원문을 보관한다. 왼쪽 원문 미리보기에서 사용한다.
+    original = read_json(storage.block_source(block["block_id"])) if block.get("source") == "hwp" else None
+    # 기존에 저장된 한글 그림 OCR 결과도 새 정렬 규칙을 화면에 적용한다 (재 OCR 불필요).
+    # 그래프로 알아본 그림(chart_table)은 값·눈금이 한 줄에 나란히 읽히도록 다시 정렬하지 않는다
+    if (block.get("source") == "hwp" and block.get("type") == "image" and result and result.get("lines")
+            and not result.get("chart_table")):
+        lines = _sort_image_reading_order(result["lines"])
+        if lines is not result["lines"]:
+            result = {**result, "lines": lines, "ocr_text": join_lines(lines)}
     return {
         **block,
+        "original": original,
         "result": result,
         "rendered": render_block(block, result, "txt"),
         "image_url": str(request.url_for("get_block_image", doc_id=doc_id, block_id=block["block_id"])) if image.exists() else None,
@@ -239,7 +359,7 @@ def _get_block(request: Request, doc_id: str, block_id: str):
 @router.get("/{doc_id}/blocks/{block_id}")
 def get_block(request: Request, doc_id: str, block_id: str):
     storage, _, block = _get_block(request, doc_id, block_id)
-    return _block_view(request, doc_id, storage, block, read_json(storage.block_result(block_id)))
+    return _block_view(request, doc_id, storage, block, clean_result(read_json(storage.block_result(block_id))))
 
 
 @router.get("/{doc_id}/blocks/{block_id}/image", name="get_block_image")
@@ -260,21 +380,77 @@ def get_page_image(request: Request, doc_id: str, page: int):
     return FileResponse(path, media_type="image/png")
 
 
+BINARY_TYPES = {
+    "pdf": "application/pdf",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+
 @router.get("/{doc_id}/result", response_class=PlainTextResponse)
 def get_result(request: Request, doc_id: str, format: str = "txt", page_separator: bool | None = None, debug: bool = False):
-    """최종 결과. page_separator 를 주지 않으면 .env 의 MERGE_PAGE_SEPARATOR 를 따른다."""
+    """
+    최종 결과. page_separator 를 주지 않으면 .env 의 MERGE_PAGE_SEPARATOR 를 따른다.
+    pdf(글자 선택·편집 가능한 PDF) / pptx(PowerPoint) 는 파일로 돌려준다 (app/pipeline/export.py).
+    """
     settings = request.app.state.settings
     storage = _storage(request, doc_id)
-    if format not in ("txt", "md"):
-        raise HTTPException(400, "format 은 txt 또는 md 여야 합니다.")
+    if format not in ("txt", "md", *BINARY_TYPES):
+        raise HTTPException(400, "format 은 txt, md, pdf, pptx 중 하나여야 합니다.")
     status = read_status(storage) or {}
     if status.get("state") != "done":
         raise HTTPException(409, "아직 처리가 끝나지 않았거나 실패한 문서입니다.")
     structure = load_structure(storage)
+    if format in BINARY_TYPES:
+        results = load_results(storage, structure)
+        skip = settings.MERGE_SKIP_PAGE_FURNITURE
+        with stage_log("export", doc_id, status.get("file_name", ""), detail=format):
+            data = (export.to_pdf(structure, results, storage, skip, debug) if format == "pdf"
+                    else export.to_pptx(structure, results, storage, skip))
+        return Response(data, media_type=BINARY_TYPES[format])
     sep = settings.MERGE_PAGE_SEPARATOR if page_separator is None else page_separator
-    text = merge_document(structure, load_results(storage, structure), format, sep, debug)
+    text = merge_document(structure, load_results(storage, structure), format, sep, debug, settings.MERGE_SKIP_PAGE_FURNITURE)
     media = "text/markdown; charset=utf-8" if format == "md" else "text/plain; charset=utf-8"
     return PlainTextResponse(text, media_type=media)
+
+
+@router.get("/{doc_id}/chunks")
+def get_chunks(request: Request, doc_id: str):
+    """
+    추출 텍스트를 나눈 청크 목록 (app/pipeline/chunking.py). DB text_chunks 에 저장된 것을 그대로 돌려준다.
+    블록을 고치거나 retry 하면 3단계와 함께 다시 만들어진다.
+    """
+    settings = request.app.state.settings
+    storage = _storage(request, doc_id)
+    if (read_status(storage) or {}).get("state") != "done":
+        raise HTTPException(409, "아직 처리가 끝나지 않았거나 실패한 문서입니다.")
+    row = _file_row(request, doc_id)
+    chunks = [
+        {k: c[k] for k in ("chunk_index", "kind", "text", "char_count", "overlap_chars", "page_start", "page_end", "block_ids")}
+        for c in db.get_text_chunks(settings.DB_PATH, row["id"])
+    ]
+    return {
+        "doc_id": doc_id,
+        "file_name": row["file_name"],
+        "chunk_size": settings.CHUNK_SIZE_CHARS,
+        "chunk_overlap": settings.CHUNK_OVERLAP_CHARS,
+        "count": len(chunks),
+        "chunks": chunks,
+    }
+
+
+@router.get("/{doc_id}/table-rows")
+def get_table_rows(request: Request, doc_id: str):
+    """
+    표를 "줄 하나 = 기록 하나" 로 나눈 목록 (app/pipeline/table_rows.py). 3단계가 만든 output/table_rows.json 을 그대로 돌려준다.
+    (DB table_rows 테이블은 쓰는 기능이 없어 뺐다. 이 파일이 원본이다)
+    기록마다 열 이름 → 칸 글자(values)가 붙어 있고, block_id 로 원래 표 블록을 찾아갈 수 있다.
+    """
+    storage = _storage(request, doc_id)
+    if (read_status(storage) or {}).get("state") != "done":
+        raise HTTPException(409, "아직 처리가 끝나지 않았거나 실패한 문서입니다.")
+    row = _file_row(request, doc_id)
+    records = (read_json(storage.table_rows_json) or {}).get("records", [])
+    return {"doc_id": doc_id, "file_name": row["file_name"], "count": len(records), "records": records}
 
 
 # ---------------------------------------------------------------------

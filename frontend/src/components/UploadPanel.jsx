@@ -3,12 +3,16 @@
  * 파일 1개를 고르고(드래그 앤 드롭 또는 클릭), 언어를 고른 뒤 업로드 버튼을 누르는 화면.
  *
  * 업로드 전에 브라우저에서 먼저 검사한다: 파일 개수(1개), 확장자, 크기(VITE_MAX_FILE_SIZE_MB).
+ * [폴더 선택] 아래 "폴더에서 골라 변환" 버튼으로 폴더를 고르면, 그 폴더의 파일 목록을 onFolder 로 넘긴다.
+ * 목록 보여 주기·고르기·차례대로 변환은 BatchPanel 이 한다. (여기서는 파일을 서버로 보내지 않는다)
+ *
  * 서버도 똑같이 검사하지만, 5MB 넘는 파일을 다 올린 뒤에 거절당하면 사용자가 기다린 시간이 아깝기 때문에 먼저 막는다.
  */
 import { useState } from 'react'
-import { ACCEPT_EXTENSIONS, LANGUAGES, MAX_FILE_SIZE_MB } from '../config'
+import { ACCEPT_EXTENSIONS, LANGUAGES, MAX_BATCH_FILES, MAX_FILE_SIZE_MB } from '../config'
+import { fileProblem } from '../fileCheck'
 
-export default function UploadPanel({ onUpload, busy, serverReady }) {
+export default function UploadPanel({ onUpload, onFolder, busy, serverReady }) {
   const [file, setFile] = useState(null)
   const [language, setLanguage] = useState('auto') // 기본값: 자동
   const [message, setMessage] = useState('')
@@ -24,16 +28,10 @@ export default function UploadPanel({ onUpload, busy, serverReady }) {
       return
     }
     const f = fileList[0]
-    const ext = f.name.includes('.') ? f.name.split('.').pop().toLowerCase() : ''
-    if (!ACCEPT_EXTENSIONS.includes(ext)) {
+    const problem = fileProblem(f)
+    if (problem) {
       setFile(null)
-      setMessage(`지원하지 않는 형식입니다 (.${ext || '없음'}). ${ACCEPT_EXTENSIONS.join(', ')} 파일만 가능합니다.`)
-      return
-    }
-    // [규칙 4] 기준값은 .env 의 VITE_MAX_FILE_SIZE_MB 에서 온다
-    if (f.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
-      setFile(null)
-      setMessage(`파일 크기는 ${MAX_FILE_SIZE_MB}MB 이하만 가능합니다. (선택한 파일: ${(f.size / 1024 / 1024).toFixed(1)}MB)`)
+      setMessage(problem)
       return
     }
     setFile(f)
@@ -94,6 +92,25 @@ export default function UploadPanel({ onUpload, busy, serverReady }) {
         <button className="primary" onClick={submit} disabled={!file || busy}>
           {busy ? '업로드 중...' : '업로드 후 분석'}
         </button>
+      </div>
+      <div className="folder-pick">
+        <label className="button-like">
+          {/* webkitdirectory: 파일 대신 폴더를 고르는 창이 열린다 (Chrome·Edge·Firefox 지원). 하위 폴더의 파일도 함께 들어온다 */}
+          <input
+            type="file"
+            hidden
+            multiple
+            webkitdirectory=""
+            onChange={(e) => {
+              const list = [...e.target.files]
+              e.target.value = '' // 같은 폴더를 다시 골라도 onChange 가 오게 비운다
+              if (list.length === 0) setMessage('고른 폴더에 파일이 없습니다.')
+              else onFolder(list)
+            }}
+          />
+          📁 폴더에서 골라 변환
+        </label>
+        <small>폴더 안의 지원 형식 파일 중 최대 {MAX_BATCH_FILES}개를 골라 차례대로 변환합니다</small>
       </div>
       {!serverReady && <p className="hint">OCR 모델을 불러오는 중입니다. 지금 올리면 준비가 끝난 뒤 처리됩니다.</p>}
       {message && <p className="error">{message}</p>}

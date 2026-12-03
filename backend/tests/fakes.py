@@ -41,7 +41,8 @@ def _gray(img: np.ndarray) -> int:
 
 
 class FakeEngines:
-    def __init__(self, settings=None, flaky: bool = False, load_delay: float = 0.0):
+    def __init__(self, settings=None, flaky: bool = False, load_delay: float = 0.0, layout_delay: float = 0.0):
+        self.layout_delay = layout_delay  # 페이지마다 레이아웃 분석에 걸리는 시간 흉내 (워커 동시 처리 테스트)
         if load_delay:
             time.sleep(load_delay)  # 모델 로딩이 오래 걸리는 상황 흉내 (health not_ready 테스트)
         self.flaky = flaky
@@ -49,6 +50,8 @@ class FakeEngines:
 
     def detect_layout(self, page: np.ndarray) -> list[dict]:
         self.calls["layout"] += 1
+        if self.layout_delay:
+            time.sleep(self.layout_delay)
         corner = tuple(int(v) for v in page[0, 0])
         if corner == RED:
             time.sleep(120)  # 시간 제한보다 훨씬 오래 걸리는 파일
@@ -61,6 +64,8 @@ class FakeEngines:
 
     def detect_text(self, crop: np.ndarray) -> list[list[float]]:
         h, w = crop.shape[:2]
+        if (w, h) == FAKE_PAGE_SIZE:
+            return []  # 페이지 전체 검출(블록 밖 글자 찾기): 가짜 페이지에는 블록 밖 글자가 없다
         g = _gray(crop)
         if g in (200, 205, 210, 215) or 195 <= g <= 220:
             # 표: 4칸 각각의 가운데에 줄 하나씩
@@ -100,6 +105,10 @@ def make_fake_engines(settings):
 
 def make_slow_loading_engines(settings):
     return FakeEngines(settings, load_delay=3.0)
+
+
+def make_slow_engines(settings):
+    return FakeEngines(settings, layout_delay=2.0)
 
 
 def make_broken_engines(settings):

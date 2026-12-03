@@ -2,3 +2,5 @@
 -r requirements.txt
 pytest==9.2.0
 httpx2==2.16.2
+# 모델 비교 스크립트(eval/compare_llm.py)의 글자 편집 거리 계산용
+rapidfuzz==3.14.6

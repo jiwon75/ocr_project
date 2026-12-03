@@ -13,6 +13,7 @@ DB 를 다루는 코드는 이 파일에만 두고, 다른 코드는 insert_uplo
 - WAL(Write-Ahead Logging) 모드: 쓰는 내용을 먼저 별도 기록 파일에 적어 두는 방식.
   한 프로세스가 쓰는 동안에도 다른 프로세스가 읽을 수 있어서, API 서버와 워커가 동시에 DB 를 써도 덜 막힌다.
 """
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -39,6 +40,31 @@ CREATE TABLE IF NOT EXISTS extracted_texts (
 
 -- file_id 로 자주 찾으므로 색인(index)을 만들어 둔다. 책의 "찾아보기"처럼 검색을 빠르게 해 준다
 CREATE INDEX IF NOT EXISTS idx_extracted_texts_file_id ON extracted_texts(file_id);
+
+-- 추출 텍스트를 검색·RAG 용으로 나눈 청크 (app/pipeline/chunking.py). 파일 하나에 여러 줄, chunk_index 는 1부터
+-- block_ids 는 이 청크에 들어 있는 블록 번호 목록(JSON 배열 문자열). 원문 위치를 찾아갈 때 쓴다
+CREATE TABLE IF NOT EXISTS text_chunks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    char_count      INTEGER NOT NULL,
+    overlap_chars   INTEGER NOT NULL,
+    page_start      INTEGER NOT NULL,
+    page_end        INTEGER NOT NULL,
+    block_ids       TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (file_id) REFERENCES uploaded_files(id),
+    UNIQUE (file_id, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_text_chunks_file_id ON text_chunks(file_id);
+
+-- 예전에 있던 표 줄 기록 테이블(table_rows)은 쓰는 기능이 없어 뺐다. 표 줄 기록은 storage/{doc_id}/output/table_rows.json 파일로만 남긴다.
+-- 이미 만들어진 DB 에 남아 있는 테이블도 지운다 (같은 내용이 파일에 있어 잃는 것은 없다)
+DROP INDEX IF EXISTS idx_table_rows_file_id;
+DROP TABLE IF EXISTS table_rows;
 """
 
 
@@ -134,8 +160,113 @@ def delete_extracted_texts(db_path: Path, file_id: int) -> None:
         conn.execute("DELETE FROM extracted_texts WHERE file_id = ?", (file_id,))
 
 
+def save_text_chunks(db_path: Path, file_id: int, chunks: list[dict]) -> None:
+    """
+    파일 하나의 청크를 통째로 바꿔 저장한다 (기존 청크 삭제 → 새로 넣기).
+    retry·수정 후 다시 합치면 청크 개수가 달라질 수 있어서, 갱신 대신 한 번에(같은 트랜잭션에서) 갈아 끼운다.
+    """
+    now = _now()
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
+        conn.executemany(
+            "INSERT INTO text_chunks (file_id, chunk_index, kind, text, char_count, overlap_chars, page_start, page_end, block_ids, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(file_id, c["chunk_index"], c["kind"], c["text"], c["char_count"], c["overlap_chars"], c["page_start"], c["page_end"],
+              json.dumps(c["block_ids"]), now) for c in chunks],
+        )
+
+
+def delete_text_chunks(db_path: Path, file_id: int) -> None:
+    """파일 전체가 실패했을 때 청크도 지운다 (extracted_texts 와 같은 이유)."""
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
+
+
+def delete_document(db_path: Path, doc_id: str) -> bool:
+    """
+    문서 하나의 DB 기록을 모두 지운다 (게시판 [삭제]). 지운 것이 있으면 True.
+    테이블끼리 연결(FOREIGN KEY)은 있지만 "부모를 지우면 자식도 같이 지우기(ON DELETE CASCADE)"가 없어서
+    자식 테이블(text_chunks → extracted_texts)부터 부모(uploaded_files) 순서로 한 트랜잭션 안에서 지운다.
+    (중간에 실패하면 모두 취소되어 일부만 지워진 상태가 남지 않는다)
+    """
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT id FROM uploaded_files WHERE doc_id = ?", (doc_id,)).fetchone()
+        if row is None:
+            return False
+        file_id = row["id"]
+        conn.execute("DELETE FROM text_chunks WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM extracted_texts WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM uploaded_files WHERE id = ?", (file_id,))
+        return True
+
+
+def get_text_chunks(db_path: Path, file_id: int) -> list[dict]:
+    """file_id 의 청크 목록 (chunk_index 순). block_ids 는 다시 리스트로 바꿔 돌려준다."""
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT * FROM text_chunks WHERE file_id = ? ORDER BY chunk_index", (file_id,)).fetchall()
+    return [{**dict(r), "block_ids": json.loads(r["block_ids"])} for r in rows]
+
+
 def get_extracted_texts(db_path: Path, file_id: int) -> list[dict]:
     """file_id 의 결과 행 목록 (보통 0개 또는 1개)."""
     with connect(db_path) as conn:
         rows = conn.execute("SELECT * FROM extracted_texts WHERE file_id = ? ORDER BY id", (file_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def _like_escape(text: str) -> str:
+    """LIKE 의 특수 글자(% _ \\)를 글자 그대로 찾도록 \\ 를 붙인다. 파일명에 '100%' 나 'a_b' 가 들어 있어도 그대로 찾기 위해서다."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def search_converted(
+    db_path: Path,
+    file_name: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[int, list[dict]]:
+    """
+    변환 결과 게시판 목록. 변환이 끝나 extracted_texts 에 결과가 있는 파일만 최신 업로드 순으로 돌려준다.
+    - file_name: 부분 일치 LIKE 검색 ('%보고서%'). 영문 대소문자는 구분하지 않는다 (SQLite LIKE 기본 동작)
+    - date_from / date_to: 업로드 날짜 기간 'YYYY-MM-DD' (양 끝 날짜 포함)
+      created_at 이 '2026-11-27T16:40:01' 형식의 문자열이라, 날짜 부분 substr(…, 1, 10) 을 문자열로 비교하면 된다
+    돌려주는 값: (조건에 맞는 전체 개수, 이번 페이지 행 목록)
+    """
+    where, params = [], []
+    if file_name:
+        where.append("u.file_name LIKE ? ESCAPE '\\'")
+        params.append(f"%{_like_escape(file_name)}%")
+    if date_from:
+        where.append("substr(u.created_at, 1, 10) >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("substr(u.created_at, 1, 10) <= ?")
+        params.append(date_to)
+    # where 에는 위에서 정한 고정 문장만 들어가고, 사용자 값은 모두 ? 로 넘긴다 (SQL 인젝션 방지)
+    cond = ("WHERE " + " AND ".join(where)) if where else ""
+    base = f"FROM extracted_texts e JOIN uploaded_files u ON u.id = e.file_id {cond}"
+    with connect(db_path) as conn:
+        total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT u.id AS file_id, u.doc_id, u.file_name, u.file_type, u.created_at AS uploaded_at,
+                       e.created_at AS converted_at, length(e.extracted_text) AS text_length,
+                       substr(e.extracted_text, 1, 120) AS preview
+                {base} ORDER BY u.created_at DESC, u.id DESC LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        ).fetchall()
+        return total, [dict(r) for r in rows]
+
+
+def get_converted(db_path: Path, doc_id: str) -> dict | None:
+    """게시판 상세보기: doc_id 의 파일 정보 + DB 에 저장된 변환 텍스트. 변환 결과가 없으면 None."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT u.id AS file_id, u.doc_id, u.file_name, u.file_type, u.created_at AS uploaded_at,
+                      e.created_at AS converted_at, e.extracted_text
+               FROM extracted_texts e JOIN uploaded_files u ON u.id = e.file_id
+               WHERE u.doc_id = ? ORDER BY e.id LIMIT 1""",
+            (doc_id,),
+        ).fetchone()
+        return dict(row) if row else None
