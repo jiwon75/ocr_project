@@ -1708,3 +1708,152 @@ button.primary:hover:not(:disabled) {
   line-height: 1.6;
   white-space: nowrap;
 }
+
+/* ---------- 게시판 두 문서 비교 (pages/ComparePage.jsx) ----------
+   줄 색: 바뀜 노랑 · A에만(삭제) 빨강 · B에만(추가) 초록. 바뀐 글자는 같은 계열의 진한 색으로 한 번 더 칠한다 */
+.board-compare .toolbar {
+  flex-wrap: wrap;
+}
+.cmp-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cmp-docs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.cmp-doc {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.cmp-doc strong {
+  word-break: break-all;
+}
+.cmp-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  font-weight: 700;
+  color: #fff;
+}
+.cmp-tag-a {
+  background: #c92a2a;
+}
+.cmp-tag-b {
+  background: #2b8a3e;
+}
+.cmp-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.cmp-stat {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #f1f3f5;
+}
+.cmp-stat-change {
+  background: #fff3bf;
+}
+.cmp-stat-delete {
+  background: #ffe3e3;
+}
+.cmp-stat-insert {
+  background: #d3f9d8;
+}
+.cmp-same {
+  margin: 0;
+  color: #2b8a3e;
+  font-weight: 600;
+}
+.cmp-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-family: ui-monospace, Consolas, 'D2Coding', 'Malgun Gothic', monospace;
+  font-size: 13px;
+}
+.cmp-table .cmp-no-col {
+  width: 52px;
+}
+.cmp-table th {
+  text-align: left;
+  padding: 8px 10px;
+  background: #f4f6fb;
+  color: #59657a;
+  font-family: system-ui, -apple-system, 'Malgun Gothic', sans-serif;
+  border-bottom: 1px solid var(--line);
+  word-break: break-all;
+}
+.cmp-table td {
+  padding: 2px 8px;
+  vertical-align: top;
+  border-bottom: 1px solid #f1f3f5;
+}
+.cmp-table td.cmp-text {
+  white-space: pre-wrap;
+  word-break: break-all;
+  tab-size: 4;
+}
+.cmp-table td.cmp-text + td.cmp-no {
+  border-left: 1px solid var(--line);
+}
+.cmp-table td.cmp-no {
+  text-align: right;
+  color: #adb5bd;
+  user-select: none;
+}
+.cmp-change td.cmp-text {
+  background: #fff9db;
+}
+.cmp-delete td.cmp-text:not(.cmp-blank) {
+  background: #fff5f5;
+}
+.cmp-insert td.cmp-text:not(.cmp-blank) {
+  background: #ebfbee;
+}
+.cmp-table td.cmp-blank {
+  background: repeating-linear-gradient(135deg, #f8f9fa 0 6px, #f1f3f5 6px 12px);
+}
+.cmp-table mark {
+  border-radius: 2px;
+  color: inherit;
+}
+.cmp-table mark.cmp-del {
+  background: #ffc9c9;
+  text-decoration: line-through;
+  text-decoration-color: rgba(201, 42, 42, 0.5);
+}
+.cmp-table mark.cmp-ins {
+  background: #b2f2bb;
+}
+.cmp-empty-line {
+  color: #adb5bd;
+  font-style: italic;
+}
+.cmp-current td {
+  box-shadow: inset 0 2px 0 var(--primary);
+}
+.cmp-fold td {
+  padding: 4px 8px;
+  text-align: center;
+  background: #f1f3ff;
+}
+.cmp-fold button.link {
+  font-size: 13px;
+}
+@media (max-width: 760px) {
+  .cmp-docs {
+    grid-template-columns: 1fr;
+  }
+}

@@ -7,12 +7,15 @@
  * - 파일명: 일부만 넣어도 찾는다 (서버에서 SQL LIKE '%입력%')
  * - 날짜: 업로드 날짜 기간 (시작일·끝일 모두 포함). 둘 중 하나만 넣어도 된다
  *
+ * 체크박스로 문서를 정확히 2개 고르면 [선택 비교]로 두 문서의 변환 텍스트를 나란히 비교한다 (ComparePage).
+ *
  * 상세보기에서 [결과 화면에서 열기]를 누르면 원본 이미지·블록 수정·다운로드가 있는 기존 결과 화면으로 간다.
  *
  * [주소(URL)]
  * - /board?file_name=보고서&date_from=2026-11-01&date_to=2026-11-30&page=2 : 검색 조건과 페이지를 주소에 둔다.
  *   그래서 상세보기에서 [← 목록](뒤로 가기)을 누르면 보던 검색 결과·페이지로 그대로 돌아온다.
  * - /board/:docId : 상세보기
+ * - /board/compare?a=&b= : 두 문서 비교
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
@@ -215,6 +218,14 @@ function BoardList() {
   }
   const open = (id) => navigate(`/board/${id}`, { state: { fromList: true } })
 
+  // 선택 비교: 체크한 순서와 상관없이 목록 위(최신)쪽 문서를 B, 아래(예전)쪽을 A 로 둔다 — 보통 "예전 → 새것" 으로 보기 때문
+  const compareSelected = () => {
+    const picked = (data?.items ?? []).filter((it) => selected.has(it.doc_id))
+    if (picked.length !== 2) return
+    const q = new URLSearchParams({ a: picked[1].doc_id, b: picked[0].doc_id })
+    navigate(`/board/compare?${q}`, { state: { fromList: true } })
+  }
+
   const load = useCallback(async () => {
     setError('')
     try {
@@ -322,6 +333,15 @@ function BoardList() {
                 선택 해제
               </button>
             )}
+            <button
+              type="button"
+              className="primary"
+              onClick={compareSelected}
+              disabled={selected.size !== 2 || deleting}
+              title={selected.size === 2 ? '체크한 두 문서의 변환 텍스트를 나란히 비교합니다' : '비교할 문서를 정확히 2개 체크해 주세요'}
+            >
+              선택 비교{selected.size === 2 ? ' (2)' : ''}
+            </button>
             <button type="button" className="danger" onClick={removeSelected} disabled={selected.size === 0 || deleting} title="체크한 문서의 원본 파일과 변환 결과를 모두 지웁니다 (되돌릴 수 없음)">
               {deleting ? '삭제 중...' : `선택 삭제${selected.size ? ` (${selected.size})` : ''}`}
             </button>

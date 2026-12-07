@@ -6,6 +6,7 @@
  *   /                    OCR 변환 (파일 업로드)
  *   /documents/:docId    문서 하나의 진행 상태 → 결과 화면
  *   /board               변환 결과 게시판 (검색 조건은 ?file_name=&date_from=&date_to=&page= 로 주소에 남는다)
+ *   /board/compare       게시판에서 고른 두 문서 비교 (?a=&b=&ignore_space=1)
  *   /board/:docId        게시판 상세보기
  * 주소로 화면을 나누면 새로고침·뒤로 가기·즐겨찾기를 해도 같은 화면이 다시 열린다.
  */
@@ -17,6 +18,7 @@ import { NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-
 import { CONFIG_ERRORS } from './config'
 import ModelInfo from './components/ModelInfo'
 import BoardPage from './pages/BoardPage'
+import ComparePage from './pages/ComparePage'
 import DocumentPage from './pages/DocumentPage'
 
 export default function App() {
@@ -72,6 +74,8 @@ export default function App() {
         <Route path="/" element={<DocumentPage serverReady={health.ready} />} />
         <Route path="/documents/:docId" element={<DocumentRoute serverReady={health.ready} />} />
         <Route path="/board" element={<BoardPage />} />
+        {/* 고정 주소 /board/compare 가 /board/:docId 보다 먼저 맞춰진다 (React Router 는 고정 경로를 우선한다) */}
+        <Route path="/board/compare" element={<ComparePage />} />
         <Route path="/board/:docId" element={<BoardPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

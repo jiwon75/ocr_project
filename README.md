@@ -373,6 +373,7 @@ npm run dev
 | POST | `/api/documents` | 파일 1개 업로드 + `language`(auto/ko/en) → `doc_id` (202, 처리는 백그라운드) |
 | GET | `/api/documents` | 게시판 목록 (`file_name`, `date_from`, `date_to`, `page`, `size`) |
 | GET | `/api/documents/{doc_id}/status` | 처리 상태 (`queued/analyzing/processing/merging/done/failed`), 진행률, 실패 사유 |
+| GET | `/api/documents/compare?a=&b=&ignore_space=` | 게시판에서 고른 두 문서의 변환 텍스트 비교 (줄·글자 단위) |
 | GET | `/api/documents/{doc_id}/text` | DB에 저장된 변환 텍스트 |
 | GET | `/api/documents/{doc_id}/result?format=txt\|md\|pdf\|pptx` | 최종 결과 내려받기 |
 | GET | `/api/documents/{doc_id}/structure` | 문서 구조 (structure.json) |

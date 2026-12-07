@@ -4,6 +4,7 @@
 
   POST  /api/documents                              파일 1개 업로드 (+language) → doc_id. 처리는 백그라운드에서
   GET   /api/documents?file_name=&date_from=&date_to=&page=&size=   변환 결과 게시판 목록 (파일명 LIKE, 업로드 날짜 기간)
+  GET   /api/documents/compare?a=&b=&ignore_space=   게시판에서 고른 두 문서의 변환 텍스트 비교 (줄·글자 단위)
   GET   /api/documents/{doc_id}/text                DB 에 저장된 변환 텍스트 (게시판 상세보기)
   GET   /api/documents/{doc_id}/status              진행 상태
   GET   /api/documents/{doc_id}/structure           블록 구조 (structure.json)
@@ -38,6 +39,7 @@ from app.models.schemas import DeleteDocumentsRequest, EditRequest, StatusRespon
 from app.pipeline import runner
 from app.pipeline.engines import LANGUAGES
 from app.pipeline import export
+from app.pipeline.compare import compare_texts
 from app.pipeline.merge import clean_result, load_results, merge_document, render_block
 from app.pipeline.processors.common import join_lines
 from app.pipeline.processors.image import _sort_image_reading_order
@@ -210,6 +212,32 @@ def list_documents(
         offset=(page - 1) * size,
     )
     return {"total": total, "page": page, "size": size, "items": items}
+
+
+@router.get("/compare")
+def compare_documents(
+    request: Request,
+    a: str = Query(..., description="왼쪽(기준) 문서 doc_id"),
+    b: str = Query(..., description="오른쪽(비교) 문서 doc_id"),
+    ignore_space: bool = Query(False, description="띄어쓰기·공백 차이는 같은 줄로 본다"),
+):
+    """
+    게시판에서 체크한 두 문서의 변환 텍스트(DB extracted_texts)를 줄 단위로 비교한다 (게시판 [선택 비교]).
+    결과 모양은 app/pipeline/compare.py 설명 참고. 두 문서 정보(파일명·날짜)도 함께 돌려준다.
+    """
+    if a == b:
+        raise HTTPException(400, "서로 다른 두 문서를 선택해 주세요.")
+    path = request.app.state.settings.DB_PATH
+    docs = []
+    for doc_id in (a, b):
+        row = db.get_converted(path, doc_id) if is_valid_doc_id(doc_id) else None
+        if not row:
+            raise HTTPException(404, "변환 결과가 없는 문서입니다.")
+        docs.append(row)
+    result = compare_texts(docs[0]["extracted_text"] or "", docs[1]["extracted_text"] or "", ignore_space=ignore_space)
+    keys = ("doc_id", "file_name", "file_type", "uploaded_at", "converted_at")
+    a_info, b_info = ({k: r[k] for k in keys} for r in docs)
+    return {"a": a_info, "b": b_info, "ignore_space": ignore_space, **result}
 
 
 def _busy_reason(request: Request, doc_id: str) -> str | None:
