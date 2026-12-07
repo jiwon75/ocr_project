@@ -302,7 +302,7 @@ def test_missed_text_band_is_reread():
     """SQLD 요약노트 2쪽 머리말 "꿈꾸는 / 라이언": 블록 전체로는 윗줄만 검출됐다. 상자가 없는 잉크 띠(아랫줄)만 잘라 다시 읽는다."""
     import numpy as np
     from types import SimpleNamespace
-    from app.pipeline.processors.text import _ink_bands, reread_missed_bands
+    from app.pipeline.processors.common import _ink_bands, reread_missed_bands
 
     crop = np.full((164, 264, 3), (250, 240, 215), np.uint8)
     for x in range(40, 220, 12):
@@ -412,3 +412,57 @@ def test_image_block_keeps_pdf_text_over_ocr():
     stored = [{"text": "트랜젝션 실행전 DB 데이터에", "confidence": None, "box": [1227.9, 1846.1, 1474.8, 1868.0]}]
     out = merge_text_layer(ocr, stored, (786.5, 1758.8))
     assert [l["text"] for l in out] == ["원자성", "트랜젝션 실행전 DB 데이터에"]
+
+
+def test_stacked_ruled_tables_are_split():
+    """오류 리스트 10행: 모델 테스트5.pdf p8-b048 — 위아래로 붙은 선 있는 표 3개가 표 하나(8행)로 잡혔다.
+    빈 가로 띠 위아래에 테두리 선이 있으면 표마다 나눈다. 선 없는 표(행 사이만 빈 것)는 나누지 않는다."""
+    import numpy as np
+
+    from app.pipeline.layout import split_stacked_tables
+
+    page = np.full((400, 300, 3), 255, np.uint8)
+
+    def ruled(y1, y2, x1=20, x2=280):
+        page[y1, x1:x2] = 0
+        page[y2, x1:x2] = 0
+        page[y1:y2 + 1, x1] = 0
+        page[y1:y2 + 1, x2 - 1] = 0
+        page[(y1 + y2) // 2, x1:x2] = 0
+        page[y1 + 8:y1 + 14, x1 + 20:x1 + 60] = 0  # 글자
+
+    ruled(10, 120)
+    ruled(131, 200, 20, 240)  # 폭이 다른 표
+    ruled(211, 330)
+    block = {"type": "table", "bbox": [15.0, 5.0, 285.0, 335.0]}
+    out = split_stacked_tables([block], page)
+    assert len(out) == 3 and all(b["split_from"] == block["bbox"] and b["type"] == "table" for b in out)
+    assert [round(b["bbox"][1]) for b in out] == [10, 131, 211]
+
+    # 좌우: 표 → 화살표(점선) → 표 → 설명 글. 표는 표로, 화살표는 그림, PDF 글자가 있는 조각은 글 블록으로 (p8-b027, p10-b013)
+    side = np.full((140, 700, 3), 255, np.uint8)
+
+    def boxed(x1, x2, y1=10, y2=120):
+        side[y1, x1:x2] = 0
+        side[y2, x1:x2] = 0
+        side[y1:y2 + 1, x1] = 0
+        side[y1:y2 + 1, x2 - 1] = 0
+        side[y1 + 20:y1 + 30, x1 + 10:x1 + 40] = 0
+
+    boxed(10, 200)
+    for x in range(230, 300, 20):
+        side[60:70, x:x + 12] = 0  # 점선 화살표
+    boxed(330, 500)
+    side[60:72, 540:680] = 0  # 설명 글 (선 아님: 높이가 있는 덩어리)
+    for x in range(540, 680, 6):
+        side[60:72, x] = 255
+    out = split_stacked_tables([{"type": "table", "bbox": [5.0, 5.0, 690.0, 130.0]}], side, text_boxes=[[545, 60, 675, 72]])
+    assert [b["type"] for b in out] == ["table", "image", "table", "text"]
+
+    # 선 없는 표: 글자 줄 사이가 비어 있어도 나누지 않는다
+    plain = np.full((200, 300, 3), 255, np.uint8)
+    for y in (20, 70, 120, 170):
+        plain[y:y + 12, 30:120] = 0
+        plain[y:y + 12, 160:260] = 0
+    assert split_stacked_tables([{"type": "table", "bbox": [10.0, 10.0, 290.0, 190.0]}], plain) == \
+        [{"type": "table", "bbox": [10.0, 10.0, 290.0, 190.0]}]

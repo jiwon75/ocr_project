@@ -201,7 +201,8 @@ def _legend(tokens, n_series, used):
             continue
         names = _split_merged(clean, n_series)
         if len(names) == n_series:
-            return names, row
+            repaired_scale = _repair_five_point_scale(names, n_series)
+            return (repaired_scale or names), row
     return None, []
 
 
@@ -280,6 +281,9 @@ def _legend_names(row, n):
     names = _split_merged([w for w, _ in words], n)
     if len(names) != n or not all(names):
         return None
+    repaired_scale = _repair_five_point_scale(names, n)
+    if repaired_scale is not None:
+        return repaired_scale
     fixed = fix_survey_labels(names)
     return [f or s for s, f in zip(names, fixed)]
 
@@ -394,6 +398,7 @@ SURVEY_LABELS = [
     "매우 높다", "높다", "낮다", "매우 낮다",
     "찬성", "반대", "의견 없음", "모름", "무응답", "잘 모르겠다", "기타",
 ]
+FIVE_POINT_SCALE = ["매우 낮다", "낮다", "보통이다", "높다", "매우 높다"]
 
 
 def _edit(a: str, b: str) -> int:
@@ -454,6 +459,36 @@ def fix_survey_labels(names: list[str]) -> list[str | None]:
     if sum(f is not None for f in fixed) * 2 <= len(names):
         return [None] * len(names)
     return fixed
+
+
+def _repair_five_point_scale(names: list[str], expected_count: int) -> list[str] | None:
+    """OCR 이 5점 척도의 '매우' 접두사를 낱개 범례로 나눴을 때 순서대로 복원한다.
+
+    예: ["매우", "낮다", "낮다", "보통이다", "높다"] 는 범례 개수와
+    척도 순서 단서가 모두 맞으면 표준 5점 척도로 정규화한다. 다른 이름이
+    섞였거나 순서가 맞지 않으면 추정하지 않는다.
+    """
+    if expected_count != len(FIVE_POINT_SCALE) or len(names) != expected_count:
+        return None
+
+    compact = [re.sub(r"\s+", "", name) for name in names]
+    prefix_positions = [i for i, name in enumerate(compact) if name == "매우"]
+    if len(prefix_positions) != 1 or prefix_positions[0] not in (0, expected_count - 1):
+        return None
+
+    normalized = [_closest_label(name) if name != "매우" else None for name in compact]
+    allowed = set(FIVE_POINT_SCALE) | {"낮다", "보통이다", "높다"}
+    if any(name != "매우" and label not in allowed for name, label in zip(compact, normalized)):
+        return None
+
+    anchors = [label for label in normalized if label in {"낮다", "보통이다", "높다"}]
+    if not {"낮다", "보통이다", "높다"}.issubset(anchors):
+        return None
+    order = {"낮다": 0, "보통이다": 1, "높다": 2}
+    anchor_order = [order[label] for label in anchors]
+    if anchor_order != sorted(anchor_order):
+        return None
+    return FIVE_POINT_SCALE.copy()
 
 
 def _cell(row, col, text, conf, threshold):

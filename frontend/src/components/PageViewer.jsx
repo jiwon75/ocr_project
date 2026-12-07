@@ -25,9 +25,17 @@ export default function PageViewer({ docId, pages, blocks, selectedId, onSelect,
               if (!original) return null
               const selected = block.block_id === selectedId
               const className = `hwp-original-block${selected ? ' selected' : ''}`
+              // PDF·이미지 화면의 상자 라벨처럼 블록 번호를 종류 색으로 단다 (오른쪽 결과와 짝 맞추기용)
+              const failed = block.status === 'failed'
+              const label = (
+                <span className="hwp-block-label" style={{ background: failed ? '#e03131' : BLOCK_TYPES[block.type]?.color ?? '#495057' }}>
+                  {block.block_id}
+                </span>
+              )
               if (block.type === 'image') {
                 return (
                   <div key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={className} onClick={() => onSelect(block.block_id, 'left')}>
+                    {label}
                     {block.image_url ? <img className="hwp-original-image" src={block.image_url} alt="한글 문서에 포함된 그림" /> : <span>그림을 표시할 수 없습니다</span>}
                   </div>
                 )
@@ -37,12 +45,14 @@ export default function PageViewer({ docId, pages, blocks, selectedId, onSelect,
                 const rows = Array.from({ length: nRows }, (_, row) => Array.from({ length: nCols }, (_, col) => cells.find((cell) => cell.row === row && cell.col === col)))
                 return (
                   <div key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={className} onClick={() => onSelect(block.block_id, 'left')}>
+                    {label}
                     <table className="hwp-original-table"><tbody>{rows.map((row, r) => <tr key={r}>{row.filter(Boolean).map((cell) => <td key={cell.col} rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined} colSpan={cell.colspan > 1 ? cell.colspan : undefined}>{cell.text ?? ''}</td>)}</tr>)}</tbody></table>
                   </div>
                 )
               }
               return (
                 <p key={block.block_id} ref={(el) => registerBox(block.block_id, el)} className={`${className}${block.type === 'header' || block.type === 'footer' ? ' hwp-running-text' : ''}`} onClick={() => onSelect(block.block_id, 'left')}>
+                  {label}
                   {original.text}
                 </p>
               )

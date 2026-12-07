@@ -407,3 +407,41 @@ def test_transparent_image_flattened_on_white(tmp_path, storage):
     preprocess(path, "png", storage, None)
     page = np.asarray(Image.open(storage.page_image(1)))
     assert page[0, 0].tolist() == [255, 255, 255]  # 올린 투명 PNG 도 흰 바탕
+
+
+def test_interleaved_pdf_lines_are_merged_left_to_right():
+    """오류 리스트 17행: 모델 테스트5.pdf 꼬리말 "- 10 -" 가 "- - 10" 으로 나왔다.
+    PDF 안에 양쪽 "-" 두 개가 한 줄, "10" 이 다른 줄로 저장돼 있었다. 같은 높이에서 가로로 끼어 있으면 한 줄로 합친다.
+    같은 높이라도 가로로 떨어진 두 단은 합치지 않는다."""
+    from app.pipeline.preprocess import _merge_interleaved_lines
+
+    dashes = [(0, 259.5, 768.5, 262.9, 778.2, "-"), (1, 277.0, 768.5, 280.5, 778.2, "-")]
+    ten = [(0, 265.5, 768.7, 274.7, 777.7, "10")]
+    assert [" ".join(w[5] for w in g) for g in _merge_interleaved_lines([dashes, ten])] == ["- 10 -"]
+
+    left = [(0, 50, 100, 200, 110, "왼쪽 단")]
+    right = [(0, 300, 100, 450, 110, "오른쪽 단")]
+    assert [" ".join(w[5] for w in g) for g in _merge_interleaved_lines([left, right])] == ["왼쪽 단", "오른쪽 단"]
+
+
+def test_footer_box_grows_along_its_row(tmp_path):
+    """모델 테스트5.pdf 9쪽: 레이아웃이 쪽번호 상자를 "9" 만 덮게 잡아 양쪽 "-" 가 사라졌다.
+    머리말·꼬리말은 같은 줄 바로 옆 단어까지 가져온다. 다른 글 블록 안 단어는 가져오지 않는다."""
+    import pymupdf
+
+    from app.pipeline.preprocess import pdf_words_in_bbox
+
+    pdf = tmp_path / "f.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=540, height=800)
+    page.insert_text((259.5, 776), "-", fontsize=10)
+    page.insert_text((268, 776), "9", fontsize=10)
+    page.insert_text((277, 776), "-", fontsize=10)
+    page.insert_text((320, 776), "본문", fontname="korea", fontsize=10)
+    doc.save(pdf)
+    scale = 2.0
+    only_nine = [267 * scale, 766 * scale, 273 * scale, 778 * scale]
+    texts = lambda ls: " ".join(l["text"] for l in ls)  # noqa: E731
+    assert texts(pdf_words_in_bbox(pdf, 1, only_nine, scale)) == "9"
+    other = [[315 * scale, 760 * scale, 400 * scale, 780 * scale]]  # "본문" 은 다른 블록 것
+    assert texts(pdf_words_in_bbox(pdf, 1, only_nine, scale, grow_row_exclude=other)) == "- 9 -"

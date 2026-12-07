@@ -56,7 +56,8 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         with stage_log("layout", doc_id, name) as _:
             structure = run_layout(prepared, storage, engines, {"doc_id": doc_id, "file_name": name, "language": job["language"]},
                                    settings.LAYOUT_SWEEP_UNCOVERED_TEXT, settings.LAYOUT_SWEEP_MIN_HEIGHT_RATIO, settings.IMAGE_SPLIT_MIN_GAP_PX,
-                                   settings.OCR_CONFIDENCE_THRESHOLD if settings.LAYOUT_SPLIT_CHARTS else None)
+                                   settings.OCR_CONFIDENCE_THRESHOLD if settings.LAYOUT_SPLIT_CHARTS else None,
+                                   split_tables=settings.LAYOUT_SPLIT_STACKED_TABLES)
         total = len(structure["blocks"])
         logger.info(f"블록 {total}개 검출", extra=log_ctx(doc_id, name, "layout"))
 
@@ -80,7 +81,6 @@ def run_document(job: dict, engines, settings: Settings) -> None:
         with stage_log("db", doc_id, name):
             save_to_db(settings, job["file_id"], name, text)
             db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
-            db.save_table_rows(settings.DB_PATH, job["file_id"], records)
 
         update_status(storage, state="done", stage="done", failed_blocks=failed)
     except PipelineError as e:
@@ -131,7 +131,6 @@ def _fail_document(settings, storage: DocStorage, job: dict, stage: str, reason:
     mark_failed(storage, stage, reason, message)
     db.delete_extracted_texts(settings.DB_PATH, job["file_id"])
     db.delete_text_chunks(settings.DB_PATH, job["file_id"])
-    db.delete_table_rows(settings.DB_PATH, job["file_id"])
     logger.error(f"파일 처리 실패: {reason} — {message}", extra=log_ctx(job["doc_id"], job["file_name"], stage))
 
 
@@ -232,7 +231,7 @@ def apply_corrections(settings: Settings, job: dict, sids: list[int]) -> dict:
 
 
 def remerge(settings: Settings, storage: DocStorage, job: dict) -> None:
-    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크 + 표 줄 기록)을 갱신한다 (retry·수정 후)."""
+    """3단계를 다시 실행하고, 같은 file_id 의 DB 행(결과 텍스트 + 청크)을 갱신한다 (retry·수정 후). 표 줄 기록은 파일로만 다시 만든다."""
     with stage_log("merge", job["doc_id"], job["file_name"]):
         text = merge_outputs(storage, settings)
         chunks = write_chunks(storage, settings)
@@ -240,4 +239,3 @@ def remerge(settings: Settings, storage: DocStorage, job: dict) -> None:
     with stage_log("db", job["doc_id"], job["file_name"]):
         save_to_db(settings, job["file_id"], job["file_name"], text)
         db.save_text_chunks(settings.DB_PATH, job["file_id"], chunks)
-        db.save_table_rows(settings.DB_PATH, job["file_id"], records)
